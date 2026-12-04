@@ -68,8 +68,10 @@ try {
 
     # 4. Replace remaining workspace links with real copies so a clean Windows
     #    host can extract the archive without creating symlinks.
-    for ($pass = 0; $pass -lt 3; $pass++) {
-        $links = @(Get-ChildItem -LiteralPath (Join-Path $app 'node_modules') -Recurse -Force -ErrorAction SilentlyContinue |
+    # Replacing one link can expose deeper links inside the copied target, so
+    # iterate until the tree is link-free instead of assuming a fixed depth.
+    for ($pass = 0; $pass -lt 25; $pass++) {
+        $links = @(Get-ChildItem -LiteralPath $app -Recurse -Force -ErrorAction SilentlyContinue |
             Where-Object { $_.Attributes -band [System.IO.FileAttributes]::ReparsePoint })
         if ($links.Count -eq 0) { break }
         foreach ($link in $links) {
@@ -96,7 +98,10 @@ try {
     }
     $links = @(Get-ChildItem -LiteralPath $app -Recurse -Force -ErrorAction SilentlyContinue |
         Where-Object { $_.Attributes -band [System.IO.FileAttributes]::ReparsePoint })
-    if ($links.Count -gt 0) { throw "runtime tree still has $($links.Count) reparse points" }
+    if ($links.Count -gt 0) {
+        $sample = ($links | Select-Object -First 10 | ForEach-Object { $_.FullName }) -join '; '
+        throw "runtime tree still has $($links.Count) reparse points (first: $sample)"
+    }
 
     # 5. Drop repository-only material from the runtime tree.
     foreach ($prune in @('docs', 'website', 'benchmarks', 'python', 'examples', 'tools', 'stdlib',
