@@ -75,7 +75,10 @@ try {
         foreach ($link in $links) {
             $linkTarget = $link.Target
             if ($linkTarget -is [array]) { $linkTarget = $linkTarget[0] }
-            if (-not [System.IO.Path]::IsPathRooted($linkTarget)) { $linkTarget = Join-Path $link.DirectoryName $linkTarget }
+            if ([string]::IsNullOrEmpty($linkTarget)) { throw "reparse point has no target: $($link.FullName)" }
+            # Directory reparse points are DirectoryInfo (no DirectoryName).
+            $linkDir = [System.IO.Path]::GetDirectoryName($link.FullName)
+            if (-not [System.IO.Path]::IsPathRooted($linkTarget)) { $linkTarget = Join-Path $linkDir $linkTarget }
             $linkTarget = [System.IO.Path]::GetFullPath($linkTarget)
             if ((Test-Path -LiteralPath $linkTarget) -and (Get-Item -LiteralPath $linkTarget).PSIsContainer) {
                 $copy = "$($link.FullName).workspace-copy"
