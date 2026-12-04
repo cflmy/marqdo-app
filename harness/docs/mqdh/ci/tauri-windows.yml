@@ -1,0 +1,27 @@
+# BLOCKED template: not active CI until a native windows agent and signing
+# credentials are attached. No artifact may be claimed before then.
+# Historical local template; the active lanes are GitHub Actions jobs in
+# .github/workflows/mqdh-windows-release.yml.
+# MQDH Tauri Windows NSIS lane (BLOCKED until a native Windows agent exists).
+#
+# The step is labelled so Woodpecker only schedules it on an agent that declares
+# `platform=windows`. Without that agent the pipeline does not run this workflow
+# and no Windows installer is produced or claimed. Native build/install smoke
+# must happen on real Windows; Wine or cross-builds are not acceptance.
+when:
+  - event: manual
+
+labels:
+  platform: windows
+
+steps:
+  build:
+    image: mcr.microsoft.com/windows/servercore:ltsc2022
+    commands:
+      - pwsh -NoProfile -File scripts/tauri/build-windows.ps1
+
+  evidence:
+    image: mcr.microsoft.com/windows/servercore:ltsc2022
+    depends_on: [build]
+    commands:
+      - pwsh -NoProfile -Command "Get-Content .ci/release-evidence.json"

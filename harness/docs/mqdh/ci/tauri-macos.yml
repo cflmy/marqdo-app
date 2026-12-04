@@ -1,0 +1,26 @@
+# BLOCKED template: not active CI until a native macos agent and signing
+# credentials are attached. No artifact may be claimed before then.
+# Historical local template; the active lanes are GitHub Actions jobs in
+# .github/workflows/mqdh-macos-release.yml.
+# MQDH Tauri macOS DMG lane (BLOCKED until a native macOS agent exists).
+#
+# Signing/notarization requires an Apple Developer ID in protected secrets.
+# Without the agent and credentials this workflow is not run and no artifact is
+# claimed; Linux cross-compilation is never presented as macOS acceptance.
+when:
+  - event: manual
+
+labels:
+  platform: macos
+
+steps:
+  build:
+    image: ghcr.io/cirruslabs/macos-runner:sonoma
+    commands:
+      - bash scripts/tauri/build-macos.sh
+
+  evidence:
+    image: ghcr.io/cirruslabs/macos-runner:sonoma
+    depends_on: [build]
+    commands:
+      - cat .ci/release-evidence.json

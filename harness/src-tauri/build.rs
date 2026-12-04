@@ -1,0 +1,24 @@
+//! Tauri build glue.
+//!
+//! The product version is owned by `packages/marqdo/harness/package.json`; it
+//! is embedded here only as a diagnostic (`--version`) value. The bundle
+//! version is supplied by `scripts/tauri/build-linux.sh` through `--config`,
+//! so there is no second version authority to maintain.
+use std::{env, fs, path::Path};
+
+fn main() {
+    let manifest = Path::new("../packages/marqdo/harness/package.json");
+    println!("cargo:rerun-if-changed={}", manifest.display());
+    let text = fs::read_to_string(manifest).expect("read packages/marqdo/harness/package.json");
+    let version = text
+        .split("\"version\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').nth(1))
+        .expect("product manifest has no version");
+    assert!(!version.is_empty(), "product version is empty");
+    println!("cargo:rustc-env=MQDH_PRODUCT_VERSION={version}");
+    if let Ok(source) = env::var("MQDH_SOURCE_SHA") {
+        println!("cargo:rustc-env=MQDH_EMBEDDED_SOURCE_SHA={source}");
+    }
+    tauri_build::build();
+}

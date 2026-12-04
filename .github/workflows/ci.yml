@@ -1,0 +1,21 @@
+# Thin public CI entry (projected by scripts/project-source.py).
+#
+# The authoritative contract lives in the root public repository; this file only
+# calls it at the exact projected root commit below. Do not add build logic here:
+# the governed plan (scripts/public/plan.json) is the only command source.
+name: ci
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  candidate:
+    uses: cflmy/marqdo/.github/workflows/candidate.yml@a6fcc9161e6bffcd764e5aeee7e1aee462ce01c8
+    with:
+      root_ref: a6fcc9161e6bffcd764e5aeee7e1aee462ce01c8
+      component: all

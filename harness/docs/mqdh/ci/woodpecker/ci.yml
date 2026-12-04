@@ -1,0 +1,41 @@
+# Marqdo Harness CI.
+#
+# The application is an independent repository: this pipeline installs the
+# locked toolchain, builds the forked DSH artifacts, runs the downstream tests
+# against one pinned trusted Marqdo CLI release, and exercises real release
+# installation. It never uses upstream official publishing credentials.
+when:
+  - event: [push, pull_request, manual, tag]
+
+steps:
+  install:
+    image: node:24.22.3-bookworm
+    environment:
+      # The upstream hook installer refuses a submodule common config; CI is
+      # the documented skip path and hooks are not needed in this pipeline.
+      CI: "true"
+    commands:
+      - corepack enable
+      - corepack prepare pnpm@11.28.5 --activate
+      - pnpm install --frozen-lockfile
+
+  build:
+    image: node:24.22.3-bookworm
+    depends_on: [install]
+    environment:
+      CI: "true"
+      DSH_CLIENT_TITLE: "Marqdo Harness"
+    commands:
+      - corepack enable
+      - corepack prepare pnpm@11.28.5 --activate
+      - pnpm run build
+
+  test:
+    image: node:24.22.3-bookworm
+    depends_on: [build]
+    environment:
+      CI: "true"
+    commands:
+      - corepack enable
+      - corepack prepare pnpm@11.28.5 --activate
+      - MQDH_TEST_INSTALL=1 MARQDO_CI_OUT=.ci bash scripts/ci.sh

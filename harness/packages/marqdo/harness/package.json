@@ -1,0 +1,26 @@
+{
+  "name": "@marqdo/mqdh-harness",
+  "version": "0.2.0-beta.1",
+  "description": "Marqdo Harness product services: ecosystem transactions, document-native execution, private knowledge and the /mqdh workbench",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": "^24.22.3 || >=26.13.1"
+  },
+  "main": "src/index.ts",
+  "exports": {
+    ".": "./src/index.ts",
+    "./web": "./src/web/index.ts",
+    "./package.json": "./package.json"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/cflmy/marqdo-app/blob/main/harness/.git",
+    "directory": "packages/marqdo/harness"
+  },
+  "scripts": {
+    "test": "node --test tests/*.test.ts"
+  },
+  "dshUpstreamSha": "4b399c39a6d1479cd84ca591b4d7c88e24d38a96"
+}

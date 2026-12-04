@@ -1,0 +1,64 @@
+# MQDH Tauri Linux installer lane.
+#
+# One frozen source SHA produces the portable archive (existing cold-install
+# contract) plus the Linux `.deb` installer from the same tree. The `.deb` is
+# the user-facing artifact; the archive stays an advanced/diagnostic asset.
+#
+# Windows and macOS are separate workflows with native-agent labels. They are
+# not simulated on this Linux agent: without a matching agent those jobs stay
+# BLOCKED. A Linux-only beta may be published explicitly as a scoped release;
+# it never claims three-platform completion.
+when:
+  - event: [push, pull_request, manual, tag]
+
+steps:
+  install:
+    image: node:24.22.3-bookworm
+    environment:
+      CI: "true"
+    commands:
+      - corepack enable
+      - corepack prepare pnpm@11.28.5 --activate
+      - pnpm install --frozen-lockfile
+
+  build:
+    image: node:24.22.3-bookworm
+    depends_on: [install]
+    environment:
+      CI: "true"
+    commands:
+      - corepack enable
+      - corepack prepare pnpm@11.28.5 --activate
+      - pnpm run build
+
+  installer:
+    image: git.cflmy.cn/cflmy/mqdh-tauri-build:0.2.0
+    depends_on: [build]
+    environment:
+      CI: "true"
+      MARQDO_CI_OUT: .ci
+      MQDH_PACKAGE_WORK: /tmp/mqdh-package-work
+    commands:
+      - bash scripts/tauri/build-linux.sh
+      - cat .ci/mqdh-release.json
+      - cat .ci/release-evidence.json
+
+  # Publishing is an explicit maintainer action. It runs on a tag pipeline, or
+  # on a manual pipeline where the maintainer passes MQDH_TAURI_PUBLISH=1 and
+  # MQDH_TAURI_VERSION=<version> (used when the tag pipeline cannot be used).
+  # A normal manual pipeline only builds evidence and publishes nothing.
+  publish:
+    image: node:24.22.3-bookworm
+    depends_on: [installer]
+    when:
+      - event: [tag, manual]
+    environment:
+      MQDH_GITEA_TOKEN:
+        from_secret: gitea_token
+      MQDH_TAURI_PUBLISH: "${MQDH_TAURI_PUBLISH}"
+      MQDH_TAURI_VERSION: "${MQDH_TAURI_VERSION}"
+      CI: "true"
+    commands:
+      - set -eu
+      - if [ -n "${CI_COMMIT_TAG:-}" ]; then version="${CI_COMMIT_TAG#mqdh-v}"; test "$version" != "$CI_COMMIT_TAG"; elif [ "${MQDH_TAURI_PUBLISH:-0}" = "1" ]; then version="$MQDH_TAURI_VERSION"; test -n "$version"; else echo "manual run without MQDH_TAURI_PUBLISH=1 -> no release"; exit 0; fi
+      - node scripts/release.ts --version "$version" --source "$CI_COMMIT_SHA" --assets .ci --publish

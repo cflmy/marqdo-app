@@ -1,0 +1,239 @@
+/**
+ * Trusted component-release discovery for the Marqdo ecosystem.
+ *
+ * The application never accepts a URL, argv or install path from a model. A
+ * component is named by its trusted catalog id; this module maps it to the
+ * authoritative Gitea repository, discovers an immutable release tag and
+ * verifies the asset name, platform, size and SHA-256 before anything is
+ * written. All transport goes through the shared {@link EgressClient}.
+ *
+ * @module @marqdo/mqdh-harness/ecosystem/sources
+ */
+
+import type { EgressClient } from '../network/client.ts'
+import { NetworkError } from '../network/client.ts'
+import { targetTriple } from '../platform/detect.ts'
+import { AUTHORITY_OWNER, giteaReleases, giteaText } from '../release/gitea.ts'
+
+/** Component ids the ecosystem manager can install from a release. */
+export type ReleasedComponent = 'cli' | 'knowledge' | 'view' | 'lint' | 'prove'
+
+/** Trusted repository identity for one component. */
+export interface ComponentSource {
+  readonly id: ReleasedComponent
+  readonly repo: string
+  /** Expected `tool.json` command for CLI Tool components. */
+  readonly toolCommand?: string
+}
+
+/** Built-in trusted source table; adding a component is a code change, not user input. */
+export const COMPONENT_SOURCES: Readonly<Record<ReleasedComponent, ComponentSource>> = {
+  cli: { id: 'cli', repo: 'marqdo-cli' },
+  knowledge: { id: 'knowledge', repo: 'marqdo-knowledge', toolCommand: 'knowledge' },
+  view: { id: 'view', repo: 'marqdo-view', toolCommand: 'view' },
+  lint: { id: 'lint', repo: 'marqdo-lint', toolCommand: 'lint' },
+  prove: { id: 'prove', repo: 'marqdo-prove', toolCommand: 'prove' },
+}
+
+/** One verified release candidate (metadata only; the asset is not downloaded yet). */
+export interface ReleaseCandidate {
+  readonly component: ReleasedComponent
+  readonly repo: string
+  readonly tag: string
+  readonly sourceSha: string | null
+  readonly assetName: string
+  readonly assetUrl: string
+  readonly assetSize: number | null
+  readonly assetSha256: string
+  readonly platform: string
+  /** Whether Gitea marks the release as a prerelease. */
+  readonly prerelease: boolean
+  readonly browserUrl: string
+  readonly ci: { pipeline: string | null; url: string | null } | null
+  readonly dependencies: readonly { id: string; sourceSha: string }[]
+}
+
+/** Discovery/download failure with a stable code. */
+export class ReleaseError extends Error {
+  override name = 'ReleaseError'
+  readonly code: string
+
+  constructor(code: string, message: string) {
+    super(message)
+    this.code = code
+  }
+}
+
+/** Parse a tag into comparable numeric parts (the prerelease suffix stays part of the tag). */
+function versionKey(tag: string): number[] {
+  const match = /(\d+)\.(\d+)\.(\d+)(?:-rc\.(\d+))?/.exec(tag)
+  if (!match) return [-1]
+  return [Number(match[1]), Number(match[2]), Number(match[3]), match[4] === undefined ? 0 : Number(match[4])]
+}
+
+/** Compare two release tags descending. */
+function compareTags(left: string, right: string): number {
+  const a = versionKey(left)
+  const b = versionKey(right)
+  for (let index = 0; index < Math.max(a.length, b.length); index++) {
+    const diff = (b[index] ?? 0) - (a[index] ?? 0)
+    if (diff !== 0) return diff
+  }
+  return right.localeCompare(left, 'en')
+}
+
+/** Derive the expected asset name. */
+function assetNameFor(component: ReleasedComponent, tag: string, platform: string): string {
+  const version = tag.replace(/^v/, '')
+  return `marqdo${component === 'cli' ? '' : `-${component}`}-${version}-${platform}.tar.gz`
+}
+
+/** Parse a `.sha256` sidecar (`<hex>  <name>`). */
+function parseShaSidecar(text: string): string | null {
+  return /([0-9a-fA-F]{64})/.exec(text)?.[1]?.toLowerCase() ?? null
+}
+
+/** Fetch release text through the shared client, mapping transport failures. */
+async function releaseText(network: EgressClient, url: string): Promise<string> {
+  try {
+    return await giteaText(network, url, 'release')
+  } catch (error) {
+    if (error instanceof NetworkError) throw new ReleaseError(error.code, error.message)
+    throw error
+  }
+}
+
+/**
+ * Discover the newest trusted candidate for one component.
+ * @param component - trusted component id.
+ * @param options - egress client, exact version preference and platform.
+ */
+export async function discoverRelease(
+  component: ReleasedComponent,
+  options: {
+    network: EgressClient
+    version?: string | undefined
+    platform?: string | undefined
+    /** `stable` excludes prerelease tags; `beta` admits them. */
+    channel?: 'stable' | 'beta' | undefined
+  },
+): Promise<ReleaseCandidate> {
+  const source = COMPONENT_SOURCES[component]
+  if (!source) throw new ReleaseError('unknown_component', `component is not installable from a release: ${component}`)
+  const platform = options.platform ?? targetTriple()
+  const authority = options.network.config.releaseAuthority.replace(/\/$/, '')
+  const releases = (await giteaReleases(options.network, `${AUTHORITY_OWNER}/${source.repo}`, 'release'))
+    .filter(release => !release.draft && (options.channel !== 'stable' || !release.prerelease))
+    .sort((left, right) => compareTags(left.tag_name, right.tag_name))
+  const selected = options.version
+    ? releases.find(release => release.tag_name === options.version
+      || release.tag_name === `v${options.version}`
+      || release.target_commitish === options.version)
+    : releases.find(release => release.assets.some(asset => asset.name === assetNameFor(component, release.tag_name, platform)))
+  if (!selected) {
+    throw new ReleaseError('no_candidate', `no trusted release for ${component}${options.version ? ` ${options.version}` : ''}`)
+  }
+  const expected = assetNameFor(component, selected.tag_name, platform)
+  const asset = selected.assets.find(candidate => candidate.name === expected)
+  if (!asset) throw new ReleaseError('no_asset', `release ${selected.tag_name} has no asset ${expected} for ${platform}`)
+  if (!asset.browser_download_url.startsWith(`${authority}/`)) {
+    throw new ReleaseError('untrusted_url', `asset URL is outside the trusted authority: ${asset.browser_download_url}`)
+  }
+  let assetSha256: string | null = null
+  let sourceSha: string | null = null
+  let ci: ReleaseCandidate['ci'] = null
+  const dependencies: { id: string; sourceSha: string }[] = []
+  const evidence = selected.assets.find(candidate => candidate.name === 'release-evidence.json')
+  if (evidence) {
+    let record: Record<string, unknown>
+    try {
+      record = JSON.parse(await releaseText(options.network, evidence.browser_download_url)) as Record<string, unknown>
+    } catch {
+      throw new ReleaseError('invalid_evidence', `release ${selected.tag_name} has unreadable release-evidence.json`)
+    }
+    if (typeof record.source_sha === 'string') sourceSha = record.source_sha
+    const assets = Array.isArray(record.assets) ? record.assets : []
+    for (const item of assets) {
+      if (typeof item !== 'object' || item === null) continue
+      const entry = item as Record<string, unknown>
+      if (entry.name === expected && typeof entry.sha256 === 'string') assetSha256 = entry.sha256.toLowerCase()
+    }
+    const ciRecord = typeof record.ci === 'object' && record.ci !== null ? record.ci as Record<string, unknown> : undefined
+    if (ciRecord) {
+      ci = {
+        pipeline: typeof ciRecord.pipeline_number === 'number' ? String(ciRecord.pipeline_number) : null,
+        url: typeof ciRecord.url === 'string' ? ciRecord.url : null,
+      }
+    }
+    const deps = Array.isArray(record.dependencies) ? record.dependencies : []
+    for (const item of deps) {
+      if (typeof item !== 'object' || item === null) continue
+      const entry = item as Record<string, unknown>
+      if (typeof entry.id === 'string' && typeof entry.source_sha === 'string') {
+        dependencies.push({ id: entry.id, sourceSha: entry.source_sha })
+      }
+    }
+  }
+  if (!assetSha256) {
+    const sidecar = selected.assets.find(candidate => candidate.name === `${expected}.sha256`)
+    if (sidecar) assetSha256 = parseShaSidecar(await releaseText(options.network, sidecar.browser_download_url))
+  }
+  if (!assetSha256) throw new ReleaseError('no_digest', `release ${selected.tag_name} has no verifiable SHA-256 for ${expected}`)
+  return {
+    component,
+    repo: source.repo,
+    tag: selected.tag_name,
+    sourceSha,
+    assetName: expected,
+    assetUrl: asset.browser_download_url,
+    assetSize: asset.size,
+    assetSha256,
+    platform,
+    prerelease: selected.prerelease,
+    browserUrl: `${authority}/${AUTHORITY_OWNER}/${source.repo}/releases/tag/${selected.tag_name}`,
+    ci,
+    dependencies,
+  }
+}
+
+/** Download result with the identity computed from the received bytes. */
+export interface DownloadResult {
+  readonly path: string
+  readonly size: number
+  readonly sha256: string
+}
+
+/**
+ * Download one verified component asset.
+ * @param candidate - discovered candidate.
+ * @param destination - private destination path.
+ * @param network - shared egress client.
+ * @param onProgress - real byte progress emitted by the client.
+ */
+export async function downloadAsset(
+  candidate: ReleaseCandidate,
+  destination: string,
+  network: EgressClient,
+  onProgress?: (progress: { received: number; total: number | null }) => void,
+  signal?: AbortSignal,
+): Promise<DownloadResult> {
+  const authority = network.config.releaseAuthority.replace(/\/$/, '')
+  if (!candidate.assetUrl.startsWith(`${authority}/`)) {
+    throw new ReleaseError('untrusted_url', `refusing to download outside the authority: ${candidate.assetUrl}`)
+  }
+  try {
+    const result = await network.download({
+      purpose: 'release',
+      url: candidate.assetUrl,
+      destination,
+      sha256: candidate.assetSha256,
+      ...(candidate.assetSize === null ? {} : { size: candidate.assetSize }),
+      ...(onProgress === undefined ? {} : { onProgress }),
+      ...(signal === undefined ? {} : { signal }),
+    })
+    return { path: result.path, size: result.size, sha256: result.sha256 }
+  } catch (error) {
+    if (error instanceof NetworkError) throw new ReleaseError(error.code, error.message)
+    throw error
+  }
+}

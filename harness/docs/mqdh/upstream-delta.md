@@ -1,0 +1,21 @@
+# 上游修改清单（upstream-delta）
+
+任何对上游 DSH 包的修改都记录在这里。新增的下游包不伪装成上游实现；产品特化优先通过 bundle patch 与公开 seam 完成。
+
+| 路径 | 修改 | 原因 | 能否使用公开 seam | 测试 | 上游 Issue/PR | 移除条件 |
+| --- | --- | --- | --- | --- | --- | --- |
+| `.github/workflows/*`（上游发布/上传/桌面打包/Cloudflare/Pages） | 删除上游文件；仅新增下游自有的 `mqdh-linux-release.yml`、`mqdh-windows-release.yml`、`mqdh-macos-release.yml` | 防止误用官方发布凭证；Gitea 是下游源码/发行权威，GitHub Actions 只做本应用 CI/CD | 不需要 | 上游 workflow 不存在；仅本仓新增的三平台发布 workflow | 无（下游发布策略） | 上游发布机制被下游显式复用时重新评估 |
+| `tsdown.config.ts`、`tsconfig.client.json` | 服务端产品包由 Node 原生执行，`@marqdo/mqdh-ui` 使用上游 Client 构建 | 产品浏览器插件通过现有动态模块加载器交付 | 使用同一个 `clientBundle` preset | `pnpm run build:artifacts`、`pnpm run build:check` | 无 | 上游自动识别非标准包组的构建类型时 |
+| `apps/cli/package.json` | 增加 `@deepseek-ai/cordis-plugin-group` 运行时依赖 | app-boot 将其列为 peer；生产部署闭包需要它 | 上游依赖声明 | `pnpm install --frozen-lockfile`；部署 smoke | 可作为通用打包修复回馈 | 上游把该 peer 改为直接依赖 |
+| `packages/marqdo/harness`、`packages/marqdo/bundle`、`scripts/mqdh.mjs`、`docs/mqdh` | 新增下游产品代码与文档 | Marqdo Harness 产品能力 | 新包，不改上游 | `scripts/ci.sh` | 无 | 不适用 |
+| `packages/client/ui-sidebar/src/client/SidebarRoot.tsx` | 为导航行提供 `data-panel-entry` | MQDH 按稳定 ID 设置 Marqdo 选中态，侧栏继续负责交互和布局 | 复用原有组件及选中态 token | Chromium 整页核对浅深色与键盘导航 | 无 | 上游提供导航行样式入口时 |
+
+## 未修改但依赖的上游 seam
+
+- `ctx.tools.register`：六个模型操作。
+- `ctx.approval.request`：文稿执行与生态变更的一次性授权。
+- `ctx.systemPrompt.section`：产品提示词段落。
+- `ctx.webServer.register`：`/mqdh` 工作台与 JSON API。
+- `sidebar.brand.mark`、`sidebar.brand.name`、`conversation.hero.brand.mark`、`sidebar.panellist` 和 `main` 槽：产品品牌、只读插件列表及 Marqdo 生态工作台。
+- `ctx.provide('mqdhRuntime')`：host 与 web 半部共享运行时。
+- profile/bundle 的 `dsh.bundle.patch`：唯一产品组合入口。

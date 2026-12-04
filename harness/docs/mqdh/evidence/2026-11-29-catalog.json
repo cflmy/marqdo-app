@@ -1,0 +1,75 @@
+{
+  "schema": "marqdo.mqdh.catalog-evidence",
+  "schema_version": 1,
+  "status": "PASS",
+  "application_sha": "01afaf2ce44effabdc8b45ebe575f580687dbb20",
+  "group_order": [
+    "Runtime",
+    "Tool",
+    "Std",
+    "Ext",
+    "Knowledge"
+  ],
+  "runtime": {
+    "cli": "3.0.0-rc.6",
+    "environment": "cli-3.0.0-rc.6-8dc0b006302e",
+    "bundle": "0.2.0",
+    "bundle_digest": "sha256:db905508dde89763b9d43b47fc5d52c6a1d5445a91f3c86a550ced43e8aac9d7",
+    "modules": 17
+  },
+  "tool": {
+    "command": "view",
+    "version": "0.3.0",
+    "binary_sha256": "ab353d09868e651cddf4b7bd774c8a7d241855499b6d34d2c01233898631237c"
+  },
+  "ext": {
+    "capability": "local:ext:demo-ext",
+    "version": "0.2.0",
+    "manifest_digest": "sha256:1535a268f91b4707913e9c8cf812f7dac5e618297ed6027a51787c4233efa8b7",
+    "lock_digest": "sha256:090f0eb2bcaa97064929574224c739b8be75909eda76bce91acb528eb4bf2138"
+  },
+  "knowledge": {
+    "collection": "kc-ff2818c3b057",
+    "sources": 1,
+    "enabled": 1
+  },
+  "browser": {
+    "engine": "Playwright Chromium 149.0.7827.55 (Playwright 1.61.1)",
+    "external_requests": 0,
+    "page_errors": 0,
+    "keyboard": "row-button focus + Enter detail",
+    "viewports": [
+      "1280x900",
+      "420x900"
+    ],
+    "themes": [
+      "light",
+      "dark"
+    ],
+    "screenshots": [
+      "2026-11-29-catalog-wide-light.png",
+      "2026-11-29-catalog-narrow-light.png",
+      "2026-11-29-catalog-narrow-dark.png"
+    ]
+  },
+  "unverified": [
+    "download-interruption/candidate-validation browser negatives",
+    "full tool/project mutation browser confirmation",
+    "keyboard-only traversal and screen-reader"
+  ],
+  "empty_home_negative": {
+    "runtime_missing": true,
+    "groups_visible": [
+      "Runtime",
+      "Tool",
+      "Std",
+      "Ext",
+      "Knowledge"
+    ],
+    "reader_status": "unavailable: installed View Tool is required",
+    "requests": 14,
+    "external_requests": 0,
+    "mutating_requests": 0,
+    "page_errors": 0
+  }
+}

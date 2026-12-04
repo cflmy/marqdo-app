@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "The MQDH shell exposes only Tauri core defaults. It has no shell, filesystem, HTTP or process permissions; the backend is started and supervised by the Rust layer.",
+  "windows": ["main"],
+  "permissions": ["core:default"]
+}

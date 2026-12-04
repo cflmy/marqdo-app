@@ -1,0 +1,50 @@
+{
+  "components": [
+    {
+      "id": "app-harness",
+      "path": "harness",
+      "projected_tree_digest": "sha256:791c1c4413444c6a01e8254cc8e1545feb09d93c7136b41658a6df384eb762e4",
+      "repository": "marqdo-app-harness",
+      "source_sha": "31da0f4bff4216e127a2786b0fe3ddc95b38a635",
+      "source_tree_digest": "sha256:a3ab4dc01bfaf7bbe756916f3d08ed3cfa27dc85f1a457d61fe9e45871c730e3",
+      "transform_digest": "sha256:babdb86b12aa54a06134e8cd39e99bb259d283c20e25e3a11166817ff79d470a"
+    }
+  ],
+  "generated": [
+    {
+      "kind": "public-domain-checker",
+      "path": "scripts/check-domain.py"
+    },
+    {
+      "kind": "governed-workflow",
+      "path": ".github/workflows/ci.yml"
+    },
+    {
+      "kind": "governed-workflow",
+      "path": ".github/workflows/mqdh-release.yml"
+    }
+  ],
+  "projected_tree_digest": "sha256:31b3c9532e80b4381c28d9358e071e1b0f73bd3eb2d309fab65595552e586a0d",
+  "projection_policy_digest": "sha256:8504168219967d31872114b321fe6e44d7043d666d1fea3c9e256d8e705841e3",
+  "public_repository": "marqdo-app",
+  "schema": "marqdo.public-source-map",
+  "schema_version": 1,
+  "source": {
+    "domain_sha": "07d72c2db363063a59c3c1b6ed4bc57894dd9660",
+    "root_sha": "d430373b154393271ea3ad5e4908d78e5f6bb3e3"
+  },
+  "transforms": [
+    {
+      "path": "AGENTS.md",
+      "projected_digest": "sha256:f5cf11cc37e5e647b1fae4fc2a71dd6a0681badccb9b8d2fd0409521963b2b42",
+      "replacements": 1,
+      "source_digest": "sha256:4917971fdacdbb505ab9d652ab235fc8f06181b110a9b2874e67b66022a11762"
+    },
+    {
+      "path": "README.md",
+      "projected_digest": "sha256:ddebe78003a92f1fe7050ce65fb3c369604bd866fe3842ad81f65367b9f1dc1e",
+      "replacements": 2,
+      "source_digest": "sha256:122927fb8258660f0f1eb418a25084b02f038dba5f5149708b7710fd1b9613c5"
+    }
+  ]
+}

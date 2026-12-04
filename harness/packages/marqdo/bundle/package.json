@@ -1,0 +1,28 @@
+{
+  "name": "@marqdo/mqdh-bundle",
+  "version": "0.1.0",
+  "description": "The single Marqdo Harness product profile patch: Marqdo services, tools, workbench and privacy defaults over dsh-base + dsh-web-app",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "main": "src/index.ts",
+  "exports": {
+    ".": "./src/index.ts",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "dependencies": {
+    "@marqdo/mqdh-harness": "workspace:*",
+    "@marqdo/mqdh-ui": "workspace:*"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/cflmy/marqdo-app/blob/main/harness/.git",
+    "directory": "packages/marqdo/bundle"
+  }
+}

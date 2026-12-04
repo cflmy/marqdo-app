@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MQDH 启动失败</title>
+<style>
+  :root { color-scheme: light dark; }
+  html, body { height: 100%; margin: 0; }
+  body { display: grid; place-items: center; font: 14px/1.7 system-ui, sans-serif; background: Canvas; color: CanvasText; }
+  main { max-width: 36rem; padding: 2rem; }
+  h1 { font-size: 1.15rem; margin: 0 0 .75rem; }
+  p, li { opacity: .8; }
+  code { font-size: .85em; }
+</style>
+</head>
+<body>
+<main>
+  <h1>MQDH 未能启动本地工作台</h1>
+  <p>可能是本地服务启动超时或后端异常退出。应用只使用本机 loopback 服务，不会连接外部页面。</p>
+  <ul>
+    <li>确认没有其它程序阻止本机回环端口；</li>
+    <li>退出后重新打开 MQDH；</li>
+    <li>查看用户数据目录下的 <code>logs/mqdh-desktop.log</code>（其中不含会话令牌）。</li>
+  </ul>
+</main>
+</body>
+</html>

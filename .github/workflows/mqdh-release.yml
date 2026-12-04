@@ -1,0 +1,172 @@
+# Governed MQDH release entry (projected by scripts/project-source.py).
+#
+# GitHub Actions is the single build authority. The three native platforms build
+# from the exact public marqdo-app commit; the governed root release contract
+# publishes one `mqdh-v<version>` tag with all platform assets. Gitee receives
+# the same bytes through mirror.yml; the old Gitea publish path is retired.
+name: MQDH release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Product version, for example 0.2.0-beta.1
+        required: true
+        type: string
+      publish:
+        description: Publish the GitHub Release after all platforms build
+        required: true
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mqdh-${{ inputs.version }}
+  cancel-in-progress: false
+
+env:
+  NODE_VERSION: "24.22.3"
+  PNPM_VERSION: "11.28.5"
+  RUST_VERSION: "1.100.0"
+  TAURI_CLI_VERSION: "2.13.0"
+  DSH_CLIENT_TITLE: "Marqdo Harness"
+  MQDH_VERSION: ${{ inputs.version }}
+
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.validate.outputs.version }}
+    steps:
+      - name: Validate the dispatch version
+        id: validate
+        shell: bash
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: validate
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: ubuntu-24.04
+          - platform: windows-2022
+          - platform: macos-14
+    runs-on: ${{ matrix.platform }}
+    timeout-minutes: 360
+    defaults:
+      run:
+        working-directory: harness
+    steps:
+      - name: Checkout the public application source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Verify the checked-out public commit
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test -f package.json
+          test -f packages/marqdo/harness/package.json
+          python3 - <<'PY'
+          import json, os, pathlib
+          declared = json.loads(pathlib.Path("packages/marqdo/harness/package.json").read_text())["version"]
+          version = os.environ["MQDH_VERSION"]
+          if declared != version:
+              raise SystemExit(f"dispatch version {version} != package version {declared}")
+          PY
+      - name: Install Linux Tauri dependencies
+        if: matrix.platform == 'ubuntu-24.04'
+        shell: bash
+        working-directory: .
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev patchelf \
+            libayatana-appindicator3-dev libssl-dev
+      - name: Set up pnpm
+        uses: pnpm/action-setup@f53f5227a9e83886ab598c617f3c170fab62f0d3
+        with:
+          version: ${{ env.PNPM_VERSION }}
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: Install pinned Rust
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+      - name: Add macOS Apple Silicon target
+        if: matrix.platform == 'macos-14'
+        shell: bash
+        run: rustup target add aarch64-apple-darwin
+      - name: Install pinned Tauri CLI
+        shell: bash
+        run: npm install -g "@tauri-apps/cli@${TAURI_CLI_VERSION}"
+      - name: Install locked workspace
+        shell: bash
+        run: pnpm install --frozen-lockfile
+      - name: Build the workspace
+        shell: bash
+        run: pnpm run build
+      - name: Build the native installer
+        shell: bash
+        env:
+          MQDH_SOURCE_SHA: ${{ github.sha }}
+          MQDH_CI_PROVIDER: github-actions
+          MQDH_CI_WORKFLOW: mqdh-release.yml
+          MQDH_CI_HEAD_SHA: ${{ github.sha }}
+          MQDH_CI_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          MARQDO_CI_OUT: ${{ github.workspace }}/harness/.ci
+        run: |
+          set -euo pipefail
+          case "${{ matrix.platform }}" in
+            ubuntu-24.04) bash scripts/tauri/build-linux.sh ;;
+            macos-14) bash scripts/tauri/build-macos.sh ;;
+            windows-2022) pwsh -NoProfile -File scripts/tauri/build-windows.ps1 ;;
+            *) echo "unsupported platform" >&2; exit 1 ;;
+          esac
+      - name: Assemble the publish set
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p .publish
+          globstar=1
+          for pattern in '.ci/*.tar.gz' '.ci/*.tar.gz.sha256' '.ci/*.deb' '.ci/*.deb.sha256' \
+                         '.ci/*.exe' '.ci/*.exe.sha256' '.ci/*.dmg' '.ci/*.dmg.sha256' \
+                         '.ci/mqdh-release.json' '.ci/release-evidence.json' \
+                         '.ci/package-evidence.json' '.ci/installers/*.json'; do
+            for file in $pattern; do
+              [ -f "$file" ] && cp "$file" .publish/
+            done
+          done
+          ls -l .publish
+      - name: Upload the platform asset set
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: mqdh-${{ matrix.platform }}-assets
+          path: harness/.publish
+          if-no-files-found: error
+          retention-days: 7
+          include-hidden-files: true
+
+  publish:
+    needs: [validate, build]
+    if: inputs.publish
+    uses: cflmy/marqdo/.github/workflows/release.yml@a6fcc9161e6bffcd764e5aeee7e1aee462ce01c8
+    with:
+      tag: mqdh-v${{ needs.validate.outputs.version }}
+      version: ${{ needs.validate.outputs.version }}
+      component: app-harness
+      artifact_pattern: mqdh-*-assets
+      prerelease: true

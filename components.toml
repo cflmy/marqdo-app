@@ -1,0 +1,13 @@
+# 本仓只登记直接子组件。Gitlink 是提交身份唯一权威，.gitmodules 是权威远端唯一记录。
+
+[[component]]
+id = "app-harness"
+path = "harness"
+kind = "app"
+state = "active"
+owner = "cflmy"
+scope = "官方单用户智能体应用、Marqdo 生态安装与更新、文稿执行、私人知识库"
+requires = ["cli"]
+checks_with = ["knowledge", "view"]
+release = "optional"
+entry = "scripts/ci.sh"
