@@ -50,9 +50,9 @@ jobs:
       fail-fast: false
       matrix:
         platform: [ubuntu-24.04, windows-2022, macos-15]
-    uses: cflmy/marqdo/.github/workflows/mqdh-native.yml@1700285b48cd9d4512080b65605e41e101f64a68
+    uses: cflmy/marqdo/.github/workflows/mqdh-native.yml@81ab24f2c8c5c895d2280398abee170015dd5307
     with:
-      root_ref: 1700285b48cd9d4512080b65605e41e101f64a68
+      root_ref: 81ab24f2c8c5c895d2280398abee170015dd5307
       app_ref: ${{ github.sha }}
       platform: ${{ matrix.platform }}
       version: ${{ needs.validate.outputs.version }}
@@ -60,10 +60,13 @@ jobs:
 
   publish:
     needs: [validate, build]
-    if: inputs.publish
+    # marqdo#126: each built platform asset may be published without waiting
+    # for the other platforms. The release contract verifies exactly the
+    # artifacts that exist in this run.
+    if: ${{ always() && inputs.publish && needs.validate.result == 'success' }}
     permissions:
       contents: write
-    uses: cflmy/marqdo/.github/workflows/release.yml@1700285b48cd9d4512080b65605e41e101f64a68
+    uses: cflmy/marqdo/.github/workflows/release.yml@81ab24f2c8c5c895d2280398abee170015dd5307
     with:
       tag: mqdh-v${{ needs.validate.outputs.version }}
       version: ${{ needs.validate.outputs.version }}
