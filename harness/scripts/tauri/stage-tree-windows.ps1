@@ -31,11 +31,20 @@ try {
         '--exclude=*.tsbuildinfo', '--exclude=.DS_Store',
         '--exclude=src-tauri/target', '--exclude=src-tauri/resources'
     )
-    Push-Location -LiteralPath $workRoot
+    # GNU tar on the Windows runner mishandles absolute -C targets, so both
+    # steps run inside their working directory and use relative paths only.
+    Push-Location -LiteralPath $root
     try {
-        & tar.exe -cf $sourceTarName @excludes -C $root .
+        $tarRel = (Resolve-Path -Relative -LiteralPath (Join-Path $workRoot $sourceTarName)).Replace('\', '/')
+        & tar.exe -cf $tarRel @excludes .
         if ($LASTEXITCODE -ne 0) { throw "source staging tar failed: $LASTEXITCODE" }
-        & tar.exe -xf $sourceTarName -C $app
+    } finally {
+        Pop-Location
+    }
+    Push-Location -LiteralPath $app
+    try {
+        $tarRel = (Resolve-Path -Relative -LiteralPath (Join-Path $workRoot $sourceTarName)).Replace('\', '/')
+        & tar.exe -xf $tarRel
         if ($LASTEXITCODE -ne 0) { throw "source staging extraction failed: $LASTEXITCODE" }
     } finally {
         Pop-Location
@@ -114,14 +123,15 @@ try {
     # 7. One gzip archive; the Tauri shell extracts it with the platform tar.
     #    Relative archive name for the same GNU tar `D:\...` reason as step 1.
     $archiveName = 'mqdh-runtime.archive'
-    Push-Location -LiteralPath $resources
+    Push-Location -LiteralPath $stage
     try {
-        & tar.exe -czf $archiveName -C $stage mqdh
+        & tar.exe -czf $archiveName mqdh
         if ($LASTEXITCODE -ne 0) { throw "runtime archive creation failed: $LASTEXITCODE" }
     } finally {
         Pop-Location
     }
     $archive = Join-Path $resources $archiveName
+    Move-Item -LiteralPath (Join-Path $stage $archiveName) -Destination $archive -Force
     Write-Output ("stage-tree-windows: OK " + $archive + " " + (Get-Item -LiteralPath $archive).Length + " bytes")
 } finally {
     Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
