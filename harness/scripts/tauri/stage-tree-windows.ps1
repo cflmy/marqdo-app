@@ -31,24 +31,16 @@ try {
         '--exclude=*.tsbuildinfo', '--exclude=.DS_Store',
         '--exclude=src-tauri/target', '--exclude=src-tauri/resources'
     )
-    # GNU tar on the Windows runner mishandles absolute -C targets, so both
-    # steps run inside their working directory and use relative paths only.
-    Push-Location -LiteralPath $root
-    try {
-        $tarRel = (Resolve-Path -Relative -LiteralPath (Join-Path $workRoot $sourceTarName)).Replace('\', '/')
-        & tar.exe -cf $tarRel @excludes .
-        if ($LASTEXITCODE -ne 0) { throw "source staging tar failed: $LASTEXITCODE" }
-    } finally {
-        Pop-Location
-    }
-    Push-Location -LiteralPath $app
-    try {
-        $tarRel = (Resolve-Path -Relative -LiteralPath (Join-Path $workRoot $sourceTarName)).Replace('\', '/')
-        & tar.exe -xf $tarRel
-        if ($LASTEXITCODE -ne 0) { throw "source staging extraction failed: $LASTEXITCODE" }
-    } finally {
-        Pop-Location
-    }
+    # GNU tar on the Windows runner reads `D:\...` as a remote `host:path`;
+    # --force-local keeps the archive local and forward slashes keep every path
+    # portable across the Git-Bash tar and the Tauri toolchain.
+    $tarPath = (Join-Path $workRoot $sourceTarName).Replace('\', '/')
+    $rootPath = $root.Replace('\', '/')
+    $appPath = $app.Replace('\', '/')
+    & tar.exe --force-local -cf $tarPath @excludes -C $rootPath .
+    if ($LASTEXITCODE -ne 0) { throw "source staging tar failed: $LASTEXITCODE" }
+    & tar.exe --force-local -xf $tarPath -C $appPath
+    if ($LASTEXITCODE -ne 0) { throw "source staging extraction failed: $LASTEXITCODE" }
     Remove-Item -LiteralPath (Join-Path $workRoot $sourceTarName) -Force -ErrorAction SilentlyContinue
 
     # 2. Production-only flat dependency tree (no link farm). Lifecycle scripts
@@ -123,15 +115,11 @@ try {
     # 7. One gzip archive; the Tauri shell extracts it with the platform tar.
     #    Relative archive name for the same GNU tar `D:\...` reason as step 1.
     $archiveName = 'mqdh-runtime.archive'
-    Push-Location -LiteralPath $stage
-    try {
-        & tar.exe -czf $archiveName mqdh
-        if ($LASTEXITCODE -ne 0) { throw "runtime archive creation failed: $LASTEXITCODE" }
-    } finally {
-        Pop-Location
-    }
+    $archivePath = (Join-Path $resources $archiveName).Replace('\', '/')
+    $stagePath = $stage.Replace('\', '/')
+    & tar.exe --force-local -czf $archivePath -C $stagePath mqdh
+    if ($LASTEXITCODE -ne 0) { throw "runtime archive creation failed: $LASTEXITCODE" }
     $archive = Join-Path $resources $archiveName
-    Move-Item -LiteralPath (Join-Path $stage $archiveName) -Destination $archive -Force
     Write-Output ("stage-tree-windows: OK " + $archive + " " + (Get-Item -LiteralPath $archive).Length + " bytes")
 } finally {
     Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
