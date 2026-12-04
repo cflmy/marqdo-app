@@ -163,7 +163,7 @@ jobs:
   publish:
     needs: [validate, build]
     if: inputs.publish
-    uses: cflmy/marqdo/.github/workflows/release.yml@a6fcc9161e6bffcd764e5aeee7e1aee462ce01c8
+    uses: cflmy/marqdo/.github/workflows/release.yml@216224741076e3d0aa1bbe250cc1a415c9fc125e
     with:
       tag: mqdh-v${{ needs.validate.outputs.version }}
       version: ${{ needs.validate.outputs.version }}
