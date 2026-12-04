@@ -236,6 +236,11 @@ fn resolve_runtime(home: &Path, app: Option<&tauri::AppHandle>, executable: &Pat
         archives.push(PathBuf::from(value));
     }
     if let Some(directory) = executable.parent() {
+        // Windows NSIS installs the bundled resource next to the executable and
+        // `--smoke` runs without an AppHandle, so the direct sibling path must
+        // be a candidate too.
+        archives.push(directory.join("mqdh-runtime.archive"));
+        archives.push(directory.join("mqdh-runtime.tar.gz"));
         archives.push(directory.join("..").join("lib").join("MQDH").join("mqdh-runtime.archive"));
         archives.push(directory.join("..").join("lib").join("MQDH").join("mqdh-runtime.tar.gz"));
         // macOS bundle layout: Contents/Resources next to Contents/MacOS.

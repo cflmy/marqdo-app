@@ -20,7 +20,9 @@ if ! command -v pnpm >/dev/null 2>&1; then
     corepack prepare pnpm@11.28.5 --activate
 fi
 pnpm install --frozen-lockfile
-DSH_CLIENT_TITLE="${DSH_CLIENT_TITLE:-Marqdo Harness}" pnpm run build
+# Type checking runs in the same-SHA Linux lane; native lanes only need the
+# build artifacts plus the staged runtime tree.
+DSH_CLIENT_TITLE="${DSH_CLIENT_TITLE:-Marqdo Harness}" pnpm run build:artifacts
 bash scripts/tauri/stage-tree.sh
 # The staged runtime archive is the only build input the bundler needs from the
 # workspace tree; dropping the install tree here keeps the runner inside its

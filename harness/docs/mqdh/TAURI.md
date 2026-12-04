@@ -97,8 +97,9 @@ node scripts/release.ts --version <v> --source "$(git rev-parse HEAD)" --assets 
 - 安装器构建环境：GitHub Actions `ubuntu-24.04` / `windows-2022` / `macos-latest`（Apple Silicon），Node 24.22.3、pnpm 11.28.5、Rust 1.100.0、Tauri CLI 2.13.0（固定版本）；本机 `scripts/tauri/build-image.sh` 仅用于开发期本地复现。
 - `build-linux.sh` 从**同一冻结 SHA** 构建，deb 与 portable 归档来自同一生产树；
   对最终 deb 字节执行解包、`--version` 与 `--smoke`（真实启动内置后端并等待就绪）。
-- `attach-installers.mjs` 把安装器摘要追加到现有 `mqdh-release.json` /
-  `release-evidence.json` 的 `installers` 字段；不新建第二套清单。
+- 原生 lane 只构建产物（`pnpm run build:artifacts`），类型检查门禁由同 SHA 的 Linux lane 承担；Linux 的 deb 与 portable 归档来自同一冷安装验证过的生产树。
+- 运行时归档按平台 staging：macOS 用 `scripts/tauri/stage-tree.sh` 保留 pnpm 符号链接树（顶层目录显式枚举，避免 libarchive 把 `tools`/`extensions` 这类同名子目录误排除）；Windows 用 `scripts/tauri/stage-tree-windows.ps1` 生成生产依赖的扁平 hoisted 树并把工作区链接替换成真实副本，保证干净主机解包不需要符号链接权限；两者都输出 gzip 归档以避开 NSIS 单文件 2 GiB 上限。
+- `attach-installers.mjs` 把安装器摘要追加到现有 `mqdh-release.json` / `release-evidence.json` 的 `installers` 字段；不新建第二套清单。
 - 发布只上传同一 SHA 的 CI 产物；安装包与归档不可变，不覆盖已有 tag/资产。
 
 ## 8. 更新策略
