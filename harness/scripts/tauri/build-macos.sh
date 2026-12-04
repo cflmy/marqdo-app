@@ -45,21 +45,30 @@ test -n "$dmg"
 final="$out/mqdh-${version}-macos-aarch64.dmg"
 cp "$dmg" "$final"
 node scripts/tauri/collect-installer.mjs --installer "$final" dmg "$target"
-# Smoke the mounted app on the native host.
-mount="$(mktemp -d)"
+# Install the app from the DMG before exercising its bundled runtime.
+smoke="$(mktemp -d)"
+mount="$smoke/mount"
+mkdir "$mount"
+trap 'hdiutil detach "$mount" >/dev/null 2>&1 || true; rm -rf "$smoke"' EXIT
 hdiutil attach -nobrowse -readonly -mountpoint "$mount" "$final" >/dev/null
 app="$(find "$mount" -maxdepth 2 -name 'MQDH.app' | head -1)"
 test -n "$app"
-"$app/Contents/MacOS/mqdh-desktop" --version
-smoke_home="$(mktemp -d)"
-if ! MQDH_HOME="$smoke_home" "$app/Contents/MacOS/mqdh-desktop" --smoke; then
+mkdir "$smoke/Applications"
+installed="$smoke/Applications/MQDH.app"
+ditto "$app" "$installed"
+hdiutil detach "$mount" >/dev/null
+binary="$installed/Contents/MacOS/mqdh-desktop"
+"$binary" --version | grep -F -- "$version"
+smoke_home="$smoke/MQDH Home"
+if ! MQDH_HOME="$smoke_home" "$binary" --smoke; then
     echo "--- mqdh desktop log ---" >&2
     cat "$smoke_home/logs/mqdh-desktop.log" >&2 || true
     exit 1
 fi
-hdiutil detach "$mount" >/dev/null
 if [ "$signed" = "1" ]; then
-    codesign --verify --deep --strict "$app"
-    spctl --assess --type execute "$app"
+    codesign --verify --deep --strict "$installed"
+    spctl --assess --type execute "$installed"
 fi
+rm -rf "$installed"
+test ! -e "$binary"
 echo "build-macos: OK $final (signed=$signed)"

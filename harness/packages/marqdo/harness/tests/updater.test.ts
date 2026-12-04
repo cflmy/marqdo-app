@@ -147,39 +147,42 @@ async function makeUpdater(authority: string): Promise<{
 
 test('checks, verifies, activates and rolls back a signed application release', async () => {
   const productVersion = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8')).version as string
+  const nextMajor = Number(productVersion.split('.')[0]) + 1
+  const previousVersion = `${nextMajor}.0.0`
+  const nextVersion = `${nextMajor + 1}.0.0`
   const target = (await detectPlatform()).target
   const root = await mkdtemp(join(tmpdir(), 'mqdh-release-build-'))
-  const v2 = await buildRelease({ root, version: '0.2.0', target })
-  const v3 = await buildRelease({ root, version: '0.3.0', target })
+  const v2 = await buildRelease({ root, version: previousVersion, target })
+  const v3 = await buildRelease({ root, version: nextVersion, target })
   const server = await startReleaseServer([
-    { tag: 'mqdh-v0.2.0', archive: v2.archive, manifest: v2.manifest, signature: v2.signature, size: v2.size },
-    { tag: 'mqdh-v0.3.0', archive: v3.archive, manifest: v3.manifest, signature: v3.signature, size: v3.size, body: '修复启动问题并更新默认 Bundle。' },
+    { tag: `mqdh-v${previousVersion}`, archive: v2.archive, manifest: v2.manifest, signature: v2.signature, size: v2.size },
+    { tag: `mqdh-v${nextVersion}`, archive: v3.archive, manifest: v3.manifest, signature: v3.signature, size: v3.size, body: '修复启动问题并更新默认 Bundle。' },
   ])
   const { updater, installRoot } = await makeUpdater(server.authority)
   try {
     const checked = await updater.check({ force: true })
-    assert.equal(checked.latest?.version, '0.3.0')
+    assert.equal(checked.latest?.version, nextVersion)
     assert.equal(checked.latest?.signature, 'verified')
     assert.equal(checked.latest?.notes, '修复启动问题并更新默认 Bundle。')
-    assert.match(checked.latest?.release_url ?? '', /releases\/tag\/mqdh-v0\.3\.0$/)
+    assert.ok(checked.latest?.release_url.endsWith(`/releases/tag/mqdh-v${nextVersion}`))
     assert.equal(checked.update_available, true)
     assert.equal(checked.current?.version, productVersion)
 
-    const installed = await updater.install({ confirm: true, version: '0.2.0' })
-    assert.equal(installed.current?.version, '0.2.0')
+    const installed = await updater.install({ confirm: true, version: previousVersion })
+    assert.equal(installed.current?.version, previousVersion)
     const pointer = await updater.current()
-    assert.equal(pointer?.version, '0.2.0')
+    assert.equal(pointer?.version, previousVersion)
     assert.equal(pointer?.source_sha, SOURCE)
     assert.equal(pointer?.previous, null)
     assert.equal(await readFile(join(installRoot, 'versions', pointer?.install_id ?? 'missing', 'SOURCE_SHA'), 'utf8'), `${SOURCE}\n`)
 
-    const second = await updater.install({ confirm: true, version: '0.3.0' })
-    assert.equal(second.current?.version, '0.3.0')
-    assert.equal((await updater.current())?.previous_version, '0.2.0')
+    const second = await updater.install({ confirm: true, version: nextVersion })
+    assert.equal(second.current?.version, nextVersion)
+    assert.equal((await updater.current())?.previous_version, previousVersion)
 
     const rolled = await updater.rollback({ confirm: true })
-    assert.equal(rolled.version, '0.2.0')
-    assert.equal((await updater.current())?.previous_version, '0.3.0')
+    assert.equal(rolled.version, previousVersion)
+    assert.equal((await updater.current())?.previous_version, nextVersion)
     await assert.rejects(updater.rollback({ confirm: false }), UpdateError)
     await assert.rejects(updater.install({ confirm: false }), UpdateError)
   } finally {

@@ -43,14 +43,28 @@ cp "$deb" "$final"
 
 node scripts/tauri/attach-installers.mjs --installer "$final" deb "$target"
 
-# Smoke the exact deb bytes: unpack, read the desktop version, start the real
-# bundled backend on loopback through the packaged tree, then stop it.
 smoke="$(mktemp -d)"
 trap 'rm -rf "$smoke"' EXIT
-dpkg-deb -x "$final" "$smoke/root"
-binary="$(find "$smoke/root" -type f -name mqdh-desktop | head -1)"
-test -n "$binary"
-"$binary" --version
-MQDH_HOME="$smoke/home" "$binary" --smoke
+if [ "${MQDH_CI_PROVIDER:-}" = "github-actions" ]; then
+    package="$(dpkg-deb -f "$final" Package)"
+    if dpkg-query -W -f='${db:Status-Status}' "$package" 2>/dev/null | grep -qx installed; then
+        echo "build-linux: native smoke requires a clean package state: $package" >&2
+        exit 1
+    fi
+    trap 'sudo dpkg -r "$package" || true; rm -rf "$smoke"' EXIT
+    sudo dpkg -i "$final"
+    binary="$(dpkg-query -L "$package" | awk '/\/mqdh-desktop$/ { print }')"
+else
+    dpkg-deb -x "$final" "$smoke/root"
+    binary="$(find "$smoke/root" -type f -name mqdh-desktop -print -quit)"
+fi
+test -x "$binary"
+"$binary" --version | grep -F -- "$version"
+MQDH_HOME="$smoke/MQDH Home" "$binary" --smoke
+if [ "${MQDH_CI_PROVIDER:-}" = "github-actions" ]; then
+    sudo dpkg -r "$package"
+    test ! -e "$binary"
+    trap 'rm -rf "$smoke"' EXIT
+fi
 echo "build-linux: OK $final"
 ls -l "$final" "$out"/mqdh-release.json "$out"/release-evidence.json

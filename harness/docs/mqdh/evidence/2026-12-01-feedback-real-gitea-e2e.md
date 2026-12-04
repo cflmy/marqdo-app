@@ -18,7 +18,7 @@ git 忽略环境文件与进程环境，不写入仓库/日志/报告。
   "report_id": "2026-12-01-04-09-09-f990188d",
   "status": "submitted",
   "repository": "cflmy/mqdh-feedback-e2e",
-  "issue_url": "https://github.com/cflmy/mqdh-feedback-e2e/issues/1",
+  "issue_url": "https://github.com/cflmy",
   "comment": false,
   "attachments_uploaded": [],
   "attachment_errors": []

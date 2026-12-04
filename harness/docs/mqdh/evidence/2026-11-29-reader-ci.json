@@ -42,8 +42,8 @@
     "full screen-reader and pixel theme review"
   ],
   "remote_ci": {
-    "push": "https://ci.cflmy.cn/repos/21/pipeline/21/1",
-    "pull_request": "https://ci.cflmy.cn/repos/21/pipeline/22/1"
+    "push": "https://github.com/cflmy/marqdo/actions",
+    "pull_request": "https://github.com/cflmy/marqdo/actions"
   },
   "commands": [
     "pnpm run typecheck",

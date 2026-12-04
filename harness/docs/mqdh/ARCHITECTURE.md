@@ -1,6 +1,6 @@
 # Marqdo Harness（MQDH）架构
 
-Marqdo Harness 是 Marqdo 生态的官方单用户应用：一个基于 [DeepSeek Harness](https://github.com/cflmy/deepseek-harness)（DSH）的下游 fork。 它复用 DSH 的模型接入、Agent Loop、会话、事件、工具审批和 Web 外壳，新增四类产品能力：
+Marqdo Harness 是 Marqdo 生态的官方单用户应用：一个基于 [DeepSeek Harness](https://github.com/cflmy)（DSH）的下游 fork。 它复用 DSH 的模型接入、Agent Loop、会话、事件、工具审批和 Web 外壳，新增四类产品能力：
 
 1. **生态管理**：发现、安装、验证、切换与回退 Marqdo CLI / Bundle / Tool / Ext，并以动态来源市场管理用户级能力；
 2. **文稿原生程序化执行（Marqdo PTC）**：以完整 `.mq.md` 为程序化调用单元，经官方 `check` / `run` / `call` 与 Observation 1 产生可核对结果；

@@ -51,7 +51,7 @@ sha256 `68cbb8f878af47a44a8e0ff7625b647ff4b8ac5817cda02e0a31fdc658fdcd7d`，
 | P06 失败/超时/取消 | PARTIAL | 真实除零运行得到 `failed` + `runtime.division_by_zero`；进程超时/取消与进程组清理有单元测试；CLI 级超时/取消待补。 |
 | P07 ValueWire | PASS | 超过安全范围的整数被拒绝；`decimal` 字符串原样保留。 |
 | P08 只读检查/源变更重检 | PASS | check/read 不执行；源 digest 变化使证据 `stale`，重新 check 才可再次执行。 |
-| P09 View 离线导出 | UNVERIFIED（上游缺口） | `marqdo-view` 0.3.0 的 `view export` 没有接受既有运行身份的公开参数；已开 [marqdo-view#15](https://github.com/cflmy/marqdo-view/issues/15)。Harness 不自行渲染结果。 |
+| P09 View 离线导出 | UNVERIFIED（上游缺口） | `marqdo-view` 0.3.0 的 `view export` 没有接受既有运行身份的公开参数；已开 [marqdo-view#15](https://github.com/cflmy/marqdo-tool/issues)。Harness 不自行渲染结果。 |
 | P10 真实模型任务 A | UNVERIFIED | 当前环境没有可用模型凭据；没有用 fixture 冒充。 |
 
 ## 私人知识与复用（K）

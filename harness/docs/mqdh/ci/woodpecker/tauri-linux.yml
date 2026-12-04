@@ -32,7 +32,7 @@ steps:
       - pnpm run build
 
   installer:
-    image: git.cflmy.cn/cflmy/mqdh-tauri-build:0.2.0
+    image: github.com/cflmy/mqdh-tauri-build:0.2.0
     depends_on: [build]
     environment:
       CI: "true"

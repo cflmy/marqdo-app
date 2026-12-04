@@ -3,7 +3,7 @@
 #
 # The image embeds the pinned Debian bookworm package set used to build the
 # `.deb`; it is an app build environment, not a shared ecosystem image and not a
-# product release. Immutable tag: `git.cflmy.cn/cflmy/mqdh-tauri-build:<version>`.
+# product release. Immutable tag: `github.com/cflmy/mqdh-tauri-build:<version>`.
 #
 #   scripts/tauri/build-image.sh             # build only
 #   scripts/tauri/build-image.sh --push      # build + push (needs MARQDO_GIT_TOKEN)
@@ -14,7 +14,7 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 root="$PWD"
 tag="${MQDH_TAURI_IMAGE_TAG:-0.2.0}"
-registry="${MQDH_TAURI_IMAGE_REGISTRY:-git.cflmy.cn/cflmy}"
+registry="${MQDH_TAURI_IMAGE_REGISTRY:-github.com/cflmy}"
 context="$root/.build/tauri-image"
 test -d "$context/debs" || { echo "missing $context/debs" >&2; exit 1; }
 test -d "$context/lists" || { echo "missing $context/lists" >&2; exit 1; }

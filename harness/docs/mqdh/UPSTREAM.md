@@ -5,7 +5,7 @@
 | 远端 | URL | 用途 |
 | --- | --- | --- |
 | `origin` | `https://github.com/cflmy/marqdo-app/blob/main/harness/.git` | 下游权威源码、工单与发布 |
-| `upstream` | `https://github.com/cflmy/deepseek-harness.git` | DSH 权威镜像，跟踪 `master` 与 `dsh-v*` 标签 |
+| `upstream` | `https://github.com/cflmy` | DSH 权威镜像，跟踪 `master` 与 `dsh-v*` 标签 |
 
 GitHub 官方仓库（`deepseek-ai/deepseek-harness`）只作为审计与回馈来源，不进入父仓 `.gitmodules`，也不作为构建时的隐式输入。
 

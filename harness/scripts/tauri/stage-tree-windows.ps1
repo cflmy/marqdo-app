@@ -20,7 +20,9 @@ if ($sha -notmatch '^[0-9a-f]{40}$') { throw "invalid source SHA: $sha" }
 try {
     # 1. Copy the built tree without VCS data, scratch or any workspace
     #    node_modules. The tar copy avoids following pnpm links.
-    $sourceTar = Join-Path $workRoot ("mqdh-runtime-src-" + [guid]::NewGuid().ToString('N').Substring(0, 8) + '.tar')
+    #    GNU tar reads an absolute `D:\...` archive name as a `host:path`
+    #    remote, so create the archive by a relative name inside $workRoot.
+    $sourceTarName = "mqdh-runtime-src-" + [guid]::NewGuid().ToString('N').Substring(0, 8) + '.tar'
     $excludes = @(
         '--exclude=.git', '--exclude=node_modules', '--exclude=.ci', '--exclude=.build',
         '--exclude=.scratch', '--exclude=.issue-work', '--exclude=.app-verify',
@@ -29,11 +31,16 @@ try {
         '--exclude=*.tsbuildinfo', '--exclude=.DS_Store',
         '--exclude=src-tauri/target', '--exclude=src-tauri/resources'
     )
-    & tar.exe -cf $sourceTar @excludes -C $root .
-    if ($LASTEXITCODE -ne 0) { throw "source staging tar failed: $LASTEXITCODE" }
-    & tar.exe -xf $sourceTar -C $app
-    if ($LASTEXITCODE -ne 0) { throw "source staging extraction failed: $LASTEXITCODE" }
-    Remove-Item -LiteralPath $sourceTar -Force -ErrorAction SilentlyContinue
+    Push-Location -LiteralPath $workRoot
+    try {
+        & tar.exe -cf $sourceTarName @excludes -C $root .
+        if ($LASTEXITCODE -ne 0) { throw "source staging tar failed: $LASTEXITCODE" }
+        & tar.exe -xf $sourceTarName -C $app
+        if ($LASTEXITCODE -ne 0) { throw "source staging extraction failed: $LASTEXITCODE" }
+    } finally {
+        Pop-Location
+    }
+    Remove-Item -LiteralPath (Join-Path $workRoot $sourceTarName) -Force -ErrorAction SilentlyContinue
 
     # 2. Production-only flat dependency tree (no link farm). Lifecycle scripts
     #    are skipped because build artifacts already exist and Windows runtime
@@ -105,9 +112,16 @@ try {
     }
 
     # 7. One gzip archive; the Tauri shell extracts it with the platform tar.
-    $archive = Join-Path $resources 'mqdh-runtime.archive'
-    & tar.exe -czf $archive -C $stage mqdh
-    if ($LASTEXITCODE -ne 0) { throw "runtime archive creation failed: $LASTEXITCODE" }
+    #    Relative archive name for the same GNU tar `D:\...` reason as step 1.
+    $archiveName = 'mqdh-runtime.archive'
+    Push-Location -LiteralPath $resources
+    try {
+        & tar.exe -czf $archiveName -C $stage mqdh
+        if ($LASTEXITCODE -ne 0) { throw "runtime archive creation failed: $LASTEXITCODE" }
+    } finally {
+        Pop-Location
+    }
+    $archive = Join-Path $resources $archiveName
     Write-Output ("stage-tree-windows: OK " + $archive + " " + (Get-Item -LiteralPath $archive).Length + " bytes")
 } finally {
     Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue

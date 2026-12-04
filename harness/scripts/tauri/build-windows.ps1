@@ -20,6 +20,7 @@ if (-not (Get-Command pnpm -ErrorAction SilentlyContinue)) {
   corepack prepare pnpm@11.28.5 --activate
 }
 pnpm install --frozen-lockfile
+if ($LASTEXITCODE -ne 0) { throw "workspace dependency install failed: $LASTEXITCODE" }
 $env:DSH_CLIENT_TITLE = if ($env:DSH_CLIENT_TITLE) { $env:DSH_CLIENT_TITLE } else { 'Marqdo Harness' }
 pnpm run build:artifacts
 if ($LASTEXITCODE -ne 0) { throw "workspace build failed: $LASTEXITCODE" }
@@ -32,8 +33,8 @@ if (-not (Test-Path src-tauri/icons/icon.ico)) { tauri icon apps/desktop/resourc
 $env:MQDH_SOURCE_SHA = if ($env:MQDH_SOURCE_SHA) { $env:MQDH_SOURCE_SHA } else { (git rev-parse HEAD) }
 # Pass the version override as a config file: the npm tauri.cmd shim rewrites
 # quotes inconsistently with inline JSON on cmd.exe.
-$tauriConfig = Join-Path $env:RUNNER_TEMP 'mqdh-tauri-config.json'
-if (-not $env:RUNNER_TEMP) { $tauriConfig = Join-Path $env:TEMP 'mqdh-tauri-config.json' }
+$runnerTemp = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { $env:TEMP }
+$tauriConfig = Join-Path $runnerTemp 'mqdh-tauri-config.json'
 Set-Content -Path $tauriConfig -Value ("{`"version`":`"$version`"}") -Encoding utf8NoBOM
 tauri build --bundles nsis --config $tauriConfig
 if ($LASTEXITCODE -ne 0) { throw "NSIS build failed: $LASTEXITCODE" }
@@ -46,6 +47,7 @@ node scripts/tauri/collect-installer.mjs --installer $final nsis x86_64-pc-windo
 Write-Output "build-windows: silent install"
 $install = Start-Process -FilePath $final -ArgumentList '/S' -PassThru
 if (-not $install.WaitForExit(240000)) { $install.Kill(); throw 'NSIS silent install timed out' }
+if ($install.ExitCode -ne 0) { throw "NSIS silent install failed: $($install.ExitCode)" }
 # The Cargo binary keeps its package name (`mqdh-desktop`), so locate whatever
 # executable the NSIS bundle installed instead of assuming a product-named one.
 $installRoot = Join-Path $env:LOCALAPPDATA 'MQDH'
@@ -59,17 +61,21 @@ if (-not $installed) { throw "per-user NSIS install has no application executabl
 Write-Output "build-windows: installed $installed"
 $versionProcess = Start-Process -FilePath $installed -ArgumentList '--version' -PassThru -NoNewWindow
 if (-not $versionProcess.WaitForExit(90000)) { $versionProcess.Kill(); throw 'installed --version timed out' }
+if ($versionProcess.ExitCode -ne 0) { throw "installed --version failed: $($versionProcess.ExitCode)" }
 Write-Output "build-windows: installed version command passed"
-$smokeHome = Join-Path $env:RUNNER_TEMP ("mqdh-smoke-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
-if (-not $env:RUNNER_TEMP) { $smokeHome = Join-Path $env:TEMP ("mqdh-smoke-" + [guid]::NewGuid().ToString('N').Substring(0, 8)) }
+$smokeHome = Join-Path $runnerTemp ("MQDH Smoke " + [guid]::NewGuid().ToString('N').Substring(0, 8))
 $env:MQDH_HOME = $smokeHome
 $smoke = Start-Process -FilePath $installed -ArgumentList '--smoke' -PassThru -NoNewWindow
 if (-not $smoke.WaitForExit(420000)) { $smoke.Kill(); throw 'installed backend --smoke timed out' }
 if ($smoke.ExitCode -ne 0) { throw "installed backend --smoke failed: $($smoke.ExitCode)" }
 Write-Output "build-windows: installed backend smoke passed"
 $uninstall = Join-Path (Split-Path $installed) 'uninstall.exe'
-if (Test-Path $uninstall) {
-  $remove = Start-Process -FilePath $uninstall -ArgumentList '/S' -PassThru
-  if (-not $remove.WaitForExit(120000)) { $remove.Kill(); throw 'NSIS uninstall timed out' }
+if (-not (Test-Path $uninstall)) { throw 'NSIS uninstaller not found' }
+$remove = Start-Process -FilePath $uninstall -ArgumentList '/S' -PassThru
+if (-not $remove.WaitForExit(120000)) { $remove.Kill(); throw 'NSIS uninstall timed out' }
+if ($remove.ExitCode -ne 0) { throw "NSIS uninstall failed: $($remove.ExitCode)" }
+for ($second = 0; $second -lt 20 -and (Test-Path $installed); $second++) {
+  Start-Sleep -Seconds 1
 }
+if (Test-Path $installed) { throw 'NSIS uninstall left the application executable in place' }
 Write-Output "build-windows: OK $final"
