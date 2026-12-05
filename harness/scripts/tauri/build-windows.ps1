@@ -26,7 +26,13 @@ pnpm run build:artifacts
 if ($LASTEXITCODE -ne 0) { throw "workspace build failed: $LASTEXITCODE" }
 & pwsh -NoProfile -File scripts/tauri/stage-tree-windows.ps1
 if ($LASTEXITCODE -ne 0) { throw "Windows runtime staging failed: $LASTEXITCODE" }
-# The staged runtime archive is the only workspace input the bundler needs;
+$target = 'x86_64-pc-windows-msvc'
+node scripts/tauri/runtime-dependency.mjs src-tauri/resources/mqdh-runtime.archive $target
+if ($LASTEXITCODE -ne 0) { throw "Windows runtime descriptor failed: $LASTEXITCODE" }
+$out = if ($env:MARQDO_CI_OUT) { $env:MARQDO_CI_OUT } else { '.ci' }
+$runtimeArchive = (Get-Content (Join-Path $out "runtime-dependency-$target.txt") -Raw).Trim()
+Remove-Item -Recurse -Force src-tauri/resources -ErrorAction SilentlyContinue
+# The staged runtime archive is distributed separately;
 # dropping the install tree keeps the 2-core runner inside its disk budget.
 Remove-Item -Recurse -Force node_modules -ErrorAction SilentlyContinue
 if (-not (Test-Path src-tauri/icons/icon.ico)) { tauri icon apps/desktop/resources/icon.png --output src-tauri/icons }
@@ -65,9 +71,14 @@ if ($versionProcess.ExitCode -ne 0) { throw "installed --version failed: $($vers
 Write-Output "build-windows: installed version command passed"
 $smokeHome = Join-Path $runnerTemp ("MQDH Smoke " + [guid]::NewGuid().ToString('N').Substring(0, 8))
 $env:MQDH_HOME = $smokeHome
+$env:MQDH_TAURI_RUNTIME_ARCHIVE = $runtimeArchive
 $smoke = Start-Process -FilePath $installed -ArgumentList '--smoke' -PassThru -NoNewWindow
 if (-not $smoke.WaitForExit(420000)) { $smoke.Kill(); throw 'installed backend --smoke timed out' }
-if ($smoke.ExitCode -ne 0) { throw "installed backend --smoke failed: $($smoke.ExitCode)" }
+if ($smoke.ExitCode -ne 0) {
+  $logPath = Join-Path $smokeHome 'logs/mqdh-desktop.log'
+  if (Test-Path $logPath) { Get-Content $logPath | Write-Error }
+  throw "installed backend --smoke failed: $($smoke.ExitCode)"
+}
 Write-Output "build-windows: installed backend smoke passed"
 $uninstall = Join-Path (Split-Path $installed) 'uninstall.exe'
 if (-not (Test-Path $uninstall)) { throw 'NSIS uninstaller not found' }

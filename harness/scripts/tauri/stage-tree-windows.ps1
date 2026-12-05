@@ -29,7 +29,7 @@ try {
         '--exclude=.integration-work', '--exclude=.migration-work', '--exclude=.dsh-build',
         '--exclude=__pycache__', '--exclude=.pytest_cache', '--exclude=*.log',
         '--exclude=*.tsbuildinfo', '--exclude=.DS_Store',
-        '--exclude=src-tauri/target', '--exclude=src-tauri/resources'
+        '--exclude=src-tauri/target', '--exclude=src-tauri/resources', '--exclude=src-tauri/runtime-dependency.json'
     )
     # GNU tar on the Windows runner reads `D:\...` as a remote `host:path`;
     # --force-local keeps the archive local and forward slashes keep every path

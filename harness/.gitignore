@@ -63,3 +63,5 @@ native/system/test/bin/
 
 # Local Cargo/CI working data (never committed)
 /.build/
+
+/src-tauri/runtime-dependency.json

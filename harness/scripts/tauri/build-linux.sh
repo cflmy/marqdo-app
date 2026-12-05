@@ -17,7 +17,8 @@ if [ ! -f "$archive" ]; then
     MQDH_PACKAGE_WORK="${MQDH_PACKAGE_WORK:-/tmp/mqdh-package}" bash scripts/package.sh
 fi
 test -f "$archive"
-bash scripts/tauri/prepare-resources.sh
+node scripts/tauri/runtime-dependency.mjs "$archive" "$target"
+runtime_archive="$(cat "$out/runtime-dependency-$target.txt")"
 
 if [ ! -f src-tauri/icons/icon.ico ] || [ ! -f src-tauri/icons/icon.icns ]; then
     tauri icon apps/desktop/resources/icon.png --output src-tauri/icons >/dev/null
@@ -60,7 +61,7 @@ else
 fi
 test -x "$binary"
 "$binary" --version | grep -F -- "$version"
-MQDH_HOME="$smoke/MQDH Home" "$binary" --smoke
+MQDH_HOME="$smoke/MQDH Home" MQDH_TAURI_RUNTIME_ARCHIVE="$runtime_archive" "$binary" --smoke
 if [ "${MQDH_CI_PROVIDER:-}" = "github-actions" ]; then
     sudo dpkg -r "$package"
     test ! -e "$binary"

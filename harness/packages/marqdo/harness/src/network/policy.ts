@@ -100,6 +100,15 @@ export const NETWORK_CONFIG_SCHEMA = 'marqdo.mqdh.network'
 /** Default configuration; every default is the documented production value. */
 export const DEFAULT_AUTHORITY = 'https://git.cflmy.cn'
 
+/** Official public release hosts admitted alongside the default release authority. */
+export const PUBLIC_RELEASE_HOSTS = [
+  'marqdo.com',
+  'github.com',
+  'api.github.com',
+  'objects.githubusercontent.com',
+  'release-assets.githubusercontent.com',
+] as const
+
 /** Gitea API root under the default authority. */
 export const DEFAULT_ISSUE_ENDPOINT = `${DEFAULT_AUTHORITY}/api/v1`
 
@@ -231,11 +240,12 @@ export function purposeAuthorities(purpose: NetworkPurpose, config: NetworkConfi
   const release = normalizeAuthority(config.releaseAuthority)
   const issue = authorityOf(new URL(config.issueEndpoint))
   const mirror = config.mirrors[purpose] ? [normalizeAuthority(config.mirrors[purpose] ?? '')] : []
+  const isDefaultAuthority = release === normalizeAuthority(DEFAULT_AUTHORITY)
   switch (purpose) {
     case 'release':
     case 'bootstrap':
     case 'update':
-      return [release, ...mirror]
+      return isDefaultAuthority ? [release, ...PUBLIC_RELEASE_HOSTS, ...mirror] : [release, ...mirror]
     case 'issue':
       return [issue, ...mirror]
     case 'market':

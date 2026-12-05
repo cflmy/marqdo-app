@@ -24,9 +24,11 @@ pnpm install --frozen-lockfile
 # build artifacts plus the staged runtime tree.
 DSH_CLIENT_TITLE="${DSH_CLIENT_TITLE:-Marqdo Harness}" pnpm run build:artifacts
 bash scripts/tauri/stage-tree.sh
-# The staged runtime archive is the only build input the bundler needs from the
-# workspace tree; dropping the install tree here keeps the runner inside its
-# disk budget before the Rust/tauri build.
+node scripts/tauri/runtime-dependency.mjs src-tauri/resources/mqdh-runtime.archive "$target"
+runtime_archive="$(cat "$out/runtime-dependency-$target.txt")"
+rm -rf src-tauri/resources
+# The staged runtime archive is distributed separately; dropping the install
+# tree here keeps the runner inside its disk budget before the Rust/tauri build.
 rm -rf node_modules
 if [ ! -f src-tauri/icons/icon.icns ]; then tauri icon apps/desktop/resources/icon.png --output src-tauri/icons >/dev/null; fi
 export MQDH_SOURCE_SHA="${MQDH_SOURCE_SHA:-$(git rev-parse HEAD)}"
@@ -45,7 +47,7 @@ test -n "$dmg"
 final="$out/mqdh-${version}-macos-aarch64.dmg"
 cp "$dmg" "$final"
 node scripts/tauri/collect-installer.mjs --installer "$final" dmg "$target"
-# Install the app from the DMG before exercising its bundled runtime.
+# Install the app from the DMG before exercising its declared runtime.
 smoke="$(mktemp -d)"
 mount="$smoke/mount"
 mkdir "$mount"
@@ -60,7 +62,7 @@ hdiutil detach "$mount" >/dev/null
 binary="$installed/Contents/MacOS/mqdh-desktop"
 "$binary" --version | grep -F -- "$version"
 smoke_home="$smoke/MQDH Home"
-if ! MQDH_HOME="$smoke_home" "$binary" --smoke; then
+if ! MQDH_HOME="$smoke_home" MQDH_TAURI_RUNTIME_ARCHIVE="$runtime_archive" "$binary" --smoke; then
     echo "--- mqdh desktop log ---" >&2
     cat "$smoke_home/logs/mqdh-desktop.log" >&2 || true
     exit 1

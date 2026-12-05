@@ -17,7 +17,7 @@ test('target triples map Node runtime identities to release names', () => {
   assert.equal(targetTriple('win32', 'x64'), 'x86_64-pc-windows-msvc')
   assert.equal((PUBLISHED_TARGETS as readonly string[]).includes('x86_64-unknown-linux-gnu'), true)
   assert.equal((PUBLISHED_TARGETS as readonly string[]).includes('x86_64-pc-windows-msvc'), true)
-  assert.equal((PUBLISHED_TARGETS as readonly string[]).includes('aarch64-apple-darwin'), false)
+  assert.equal((PUBLISHED_TARGETS as readonly string[]).includes('aarch64-apple-darwin'), true)
 })
 
 test('glibc comparison enforces the published minimum', () => {

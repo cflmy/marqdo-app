@@ -303,18 +303,41 @@ export class EgressClient {
     }
   }
 
-  /** One download attempt. */
+  /** One download attempt, following policy-validated redirects. */
   async #downloadOnce(options: EgressDownload, url: URL, mirror: boolean): Promise<DownloadOutcome> {
     const maxBytes = options.maxBytes ?? this.config.maxBytes
-    const handle = await this.#send(url, {
-      method: 'GET',
-      headers: {},
-      timeoutMs: options.timeoutMs ?? this.config.timeoutMs,
-      signal: options.signal,
-      purpose: options.purpose,
-      mirror,
-    })
-    const status = handle.response.statusCode ?? 0
+    let currentUrl = url
+    let currentMirror = mirror
+    let handle!: StreamHandle
+    let status = 0
+    for (let hop = 0; ; hop++) {
+      handle = await this.#send(currentUrl, {
+        method: 'GET',
+        headers: {},
+        timeoutMs: options.timeoutMs ?? this.config.timeoutMs,
+        signal: options.signal,
+        purpose: options.purpose,
+        mirror: currentMirror,
+      })
+      status = handle.response.statusCode ?? 0
+      if (!isRedirect(status)) break
+      const location = handle.response.headers.location
+      handle.response.resume()
+      handle.request.destroy()
+      if (typeof location !== 'string') {
+        throw new NetworkError('redirect_invalid', 'redirect response has no Location', { status })
+      }
+      if (hop >= this.config.maxRedirects) {
+        throw new NetworkError('redirect_limit', `more than ${this.config.maxRedirects} redirects`, { status })
+      }
+      const next = new URL(location, currentUrl)
+      const classified = classifyUrl(next, options.purpose, this.config)
+      if (!classified.allowed) {
+        throw new NetworkError(classified.code, `redirect target refused: ${classified.reason}`)
+      }
+      currentUrl = next
+      currentMirror = classified.mirror
+    }
     if (status !== 200) {
       handle.request.destroy()
       throw new NetworkError(`http_${status}`, `download failed with HTTP ${status}`, { status, retryable: status >= 500 })
@@ -380,15 +403,15 @@ export class EgressClient {
       at: new Date().toISOString(),
       purpose: options.purpose,
       method: 'GET',
-      authority: authorityOf(url),
+      authority: authorityOf(currentUrl),
       status,
       bytes: received,
       duration_ms: handle.durationMs,
-      mirror,
+      mirror: currentMirror,
       outcome: 'ok',
       code: null,
     })
-    return { path: options.destination, size: received, sha256, url: url.toString(), mirror }
+    return { path: options.destination, size: received, sha256, url: currentUrl.toString(), mirror: currentMirror }
   }
 
   /** Controlled probe for `mqdh network check`; never sends credentials or bodies. */
@@ -650,7 +673,7 @@ export class EgressClient {
   async #openProxyTunnel(
     proxy: URL,
     target: URL,
-    address: ResolvedAddress,
+    _address: ResolvedAddress,
     timeoutMs: number,
     signal: AbortSignal | undefined,
   ): Promise<TLSSocket | Socket> {
@@ -675,7 +698,8 @@ export class EgressClient {
         }, { once: true })
       }
     })
-    const connectAuthority = `${withBrackets(address.address)}:${finalPort(target)}`
+    const connectHost = target.hostname.replace(/^\[|\]$/g, '')
+    const connectAuthority = `${withBrackets(connectHost)}:${finalPort(target)}`
     const credentials = proxy.username === ''
       ? ''
       : `proxy-authorization: Basic ${Buffer.from(`${decodeURIComponent(proxy.username)}:${decodeURIComponent(proxy.password)}`).toString('base64')}\r\n`
