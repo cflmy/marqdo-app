@@ -48,7 +48,8 @@ final="$out/mqdh-${version}-macos-aarch64.dmg"
 cp "$dmg" "$final"
 node scripts/tauri/collect-installer.mjs --installer "$final" dmg "$target"
 # Install the app from the DMG before exercising its declared runtime.
-smoke="$(mktemp -d)"
+# Resolve /var -> /private/var on macOS so MQDH_HOME does not cross a symlink.
+smoke="$(cd "$(mktemp -d)" && pwd -P)"
 mount="$smoke/mount"
 mkdir "$mount"
 trap 'hdiutil detach "$mount" >/dev/null 2>&1 || true; rm -rf "$smoke"' EXIT
