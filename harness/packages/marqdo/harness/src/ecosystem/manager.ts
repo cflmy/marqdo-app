@@ -15,14 +15,14 @@ import { copyFile, lstat, mkdir, readFile, readdir, rename, rm, stat } from 'nod
 import { dirname, join } from 'node:path'
 import { withLock } from '../core/lock.ts'
 import { runProcess } from '../core/process.ts'
-import { extractTarGz } from '../core/tar.ts'
+import { extractArchive, extractTarGz } from '../core/tar.ts'
 import {
   digestFile, isDirectory, readJson, readText, writeJsonAtomic,
 } from '../core/fsx.ts'
 import type { MdhLayout } from '../core/home.ts'
 import type { EgressClient } from '../network/client.ts'
 import { targetTriple } from '../platform/detect.ts'
-import { COMPONENT_SOURCES, discoverRelease, downloadAsset } from './sources.ts'
+import { COMPONENT_SOURCES, discoverRelease, downloadAsset, downloadBundle } from './sources.ts'
 import type { ReleasedComponent, ReleaseCandidate } from './sources.ts'
 
 /** Environment manifest schema. */
@@ -59,7 +59,7 @@ interface ReleaseInfo {
   target_triple: string
   supported_platforms?: string[]
   binaries?: Record<string, { sha256: string; size: number }>
-  stdlib?: { version: string; tree_digest: string; aliases_digest?: string; name?: string; files?: string[] }
+  stdlib?: { version: string; tree_digest: string; aliases_digest?: string; name?: string; files?: string[] } | null
   protocols?: Record<string, unknown>
 }
 
@@ -118,11 +118,32 @@ export function runtimeBinaryName(
   return nodePlatform === 'win32' ? `${base}.exe` : base
 }
 
-/** Recompute the bundle digest from the extracted stdlib directory. */
-async function bundleDigest(directory: string): Promise<string> {
-  const manifest = await readJson<{ digest?: string }>(join(directory, 'stdlib.json'))
-  if (!manifest || typeof manifest.digest !== 'string') throw new EcosystemError('bundle manifest has no digest')
-  return manifest.digest
+/** Recompute/read the bundle metadata from the extracted stdlib directory. */
+async function readBundleManifest(directory: string): Promise<{ version: string; digest: string; aliases_digest?: string }> {
+  const manifest = await readJson<{ version?: string; digest?: string; aliases_digest?: string }>(join(directory, 'stdlib.json'))
+  if (!manifest || typeof manifest.digest !== 'string' || typeof manifest.version !== 'string') {
+    throw new EcosystemError('bundle manifest has no version or digest')
+  }
+  return {
+    version: manifest.version,
+    digest: manifest.digest,
+    ...(typeof manifest.aliases_digest === 'string' ? { aliases_digest: manifest.aliases_digest } : {}),
+  }
+}
+
+/** Recursively list relative `.mq.md` module paths inside a stdlib directory. */
+async function listStdlibModules(root: string, prefix = ''): Promise<string[]> {
+  const entries = await readdir(root, { withFileTypes: true }).catch(() => [])
+  const found: string[] = []
+  for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name, 'en'))) {
+    const rel = prefix ? `${prefix}/${entry.name}` : entry.name
+    if (entry.isDirectory()) {
+      found.push(...await listStdlibModules(join(root, entry.name), rel))
+    } else if (entry.isFile() && entry.name.endsWith('.mq.md')) {
+      found.push(rel)
+    }
+  }
+  return found
 }
 
 /** Read and validate a release manifest against one candidate. */
@@ -152,10 +173,17 @@ async function verifyRelease(root: string, candidate: ReleaseCandidate, platform
     const declared = expected.sha256.startsWith('sha256:') ? expected.sha256 : `sha256:${expected.sha256}`
     if (actual !== declared) throw new EcosystemError(`binary digest mismatch: ${name}`)
   }
-  if (!info.stdlib) throw new EcosystemError('release manifest has no adjacent Bundle identity')
-  const bundle = await bundleDigest(join(root, 'stdlib'))
-  if (bundle !== info.stdlib.tree_digest) {
-    throw new EcosystemError(`Bundle digest mismatch: manifest=${bundle}, release=${info.stdlib.tree_digest}`)
+  const bundleManifest = await readBundleManifest(join(root, 'stdlib'))
+  if (info.stdlib) {
+    if (bundleManifest.digest !== info.stdlib.tree_digest) {
+      throw new EcosystemError(`Bundle digest mismatch: manifest=${bundleManifest.digest}, release=${info.stdlib.tree_digest}`)
+    }
+  } else {
+    info.stdlib = {
+      version: bundleManifest.version,
+      tree_digest: bundleManifest.digest,
+      ...(bundleManifest.aliases_digest === undefined ? {} : { aliases_digest: bundleManifest.aliases_digest }),
+    }
   }
   if (info.protocols && (info.protocols.analysis !== 3 || info.protocols.observation !== 1)) {
     throw new EcosystemError('release does not implement Analysis 3 / Observation 1')
@@ -265,6 +293,8 @@ export class EcosystemManager {
         modules = release.stdlib.files.filter(file => file.endsWith('.mq.md'))
       } else if (stdlib && Array.isArray(stdlib.files)) {
         modules = stdlib.files.filter((file): file is string => typeof file === 'string' && file.endsWith('.mq.md'))
+      } else {
+        modules = await listStdlibModules(join(root, 'stdlib'))
       }
       tools = await this.#listTools(join(root, current.tool_home))
     }
@@ -334,8 +364,19 @@ export class EcosystemManager {
         }
         const tree = join(staging, 'tree')
         await mkdir(tree, { recursive: true, mode: 0o700 })
-        await extractTarGz(await readFile(archive), tree)
+        await extractArchive(await readFile(archive), candidate.assetName, tree)
         const root = await locateRoot(tree)
+        if (!await isDirectory(join(root, 'stdlib'))) {
+          const bundleCandidate = candidate.bundle
+          if (!bundleCandidate) {
+            throw new EcosystemError('standalone CLI archive has no stdlib directory and no companion Std Bundle candidate')
+          }
+          const bundleArchive = join(staging, bundleCandidate.assetName)
+          await downloadBundle(bundleCandidate, bundleArchive, this.#network, options.signal)
+          const stdlibDir = join(root, 'stdlib')
+          await mkdir(stdlibDir, { recursive: true, mode: 0o755 })
+          await extractTarGz(await readFile(bundleArchive), stdlibDir)
+        }
         const info = await verifyRelease(root, candidate, platform)
         const stdlib = info.stdlib
         if (!stdlib) throw new EcosystemError('release manifest has no adjacent Bundle identity')
@@ -530,7 +571,7 @@ export class EcosystemManager {
       }
       const tree = join(staging, 'tree')
       await mkdir(tree, { recursive: true, mode: 0o700 })
-      await extractTarGz(await readFile(archive), tree)
+      await extractArchive(await readFile(archive), candidate.assetName, tree)
       const manifestPath = await findFile(tree, 'tool.json', 3)
       if (manifestPath === undefined) {
         throw new EcosystemError(`${component} release ${candidate.tag} has no tool.json`)

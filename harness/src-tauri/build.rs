@@ -20,5 +20,10 @@ fn main() {
     if let Ok(source) = env::var("MQDH_SOURCE_SHA") {
         println!("cargo:rustc-env=MQDH_EMBEDDED_SOURCE_SHA={source}");
     }
+    let runtime = Path::new("runtime-dependency.json");
+    println!("cargo:rerun-if-changed={}", runtime.display());
+    if let Ok(descriptor) = fs::read_to_string(runtime) {
+        println!("cargo:rustc-env=MQDH_RUNTIME_DEPENDENCY={}", descriptor.trim());
+    }
     tauri_build::build();
 }

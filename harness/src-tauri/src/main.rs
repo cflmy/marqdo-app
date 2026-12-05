@@ -4,7 +4,7 @@
 //! business state and Harness service stay in the existing MQDH workbench. The
 //! shell:
 //!
-//! 1. resolves the bundled, prebuilt MQDH tree and its Node runtime;
+//! 1. retrieves and verifies the released MQDH tree and its Node runtime;
 //! 2. starts the existing `scripts/mqdh.mjs` launcher on loopback with an
 //!    OS-assigned port;
 //! 3. waits for the readiness line printed by the existing DSH web server and
@@ -21,12 +21,15 @@ use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tauri::{Manager, RunEvent, Url, WebviewUrl, WebviewWindowBuilder};
+
+mod runtime;
+use runtime::{RuntimeDependency, ensure_runtime};
 
 /// Product version embedded from the package manifest at compile time.
 const VERSION: &str = env!("MQDH_PRODUCT_VERSION");
@@ -48,12 +51,13 @@ struct ShellState {
     child: Mutex<Option<Child>>,
     port: AtomicU16,
     home: PathBuf,
-    tree: PathBuf,
+    stopping: AtomicBool,
 }
 
 impl ShellState {
     /// Stop only the process tree this shell started, never unrelated services.
     fn stop(&self) {
+        self.stopping.store(true, Ordering::SeqCst);
         let Some(mut child) = self.child.lock().ok().and_then(|mut guard| guard.take()) else {
             return;
         };
@@ -154,76 +158,24 @@ fn resolve_home() -> PathBuf {
     PathBuf::from(".mqdh")
 }
 
-/// Extract the verified portable tree into the user data directory once.
-///
-/// Tauri's Linux deb walker drops symlinks, and the pnpm `node_modules` tree is
-/// symlink-based. The installer therefore ships the cold-install-verified
-/// `.tar.gz` as one resource and the shell materialises it here, preserving the
-/// exact bytes and symlinks. Later starts reuse the completed tree.
-fn ensure_runtime(archive: &Path, home: &Path) -> Result<(PathBuf, PathBuf), String> {
-    let root = home.join("runtime");
-    let tree = root.join("mqdh");
-    let node_name = if cfg!(windows) { "node.exe" } else { "node" };
-    let marked = tree.join(".complete");
-    if marked.is_file()
-        && tree.join("scripts").join("mqdh.mjs").is_file()
-        && tree.join("runtime").join(node_name).is_file()
-    {
-        return Ok((tree.clone(), tree.join("runtime").join(node_name)));
-    }
-    fs::create_dir_all(&root).map_err(|error| format!("cannot create {}: {error}", root.display()))?;
-    let temporary = root.join(format!("extract-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&temporary);
-    fs::create_dir_all(&temporary).map_err(|error| format!("cannot create extraction dir: {error}"))?;
-    log_line(home, &format!("runtime: extracting {}", archive.display()));
-    // Extract with the platform `tar` (GNU tar / bsdtar / Windows tar), which
-    // preserves the pnpm symlink tree exactly. The bundled archive is trusted
-    // release content; the extraction target is a fresh app-owned directory.
-    let status = Command::new("tar")
-        .arg("-xf")
-        .arg(archive)
-        .arg("-C")
-        .arg(&temporary)
-        .status()
-        .map_err(|error| format!("cannot run tar for {}: {error}", archive.display()))?;
-    if !status.success() {
-        return Err(format!("runtime archive extraction failed: {status}"));
-    }
-    let top = fs::read_dir(&temporary)
-        .map_err(|error| format!("cannot inspect extraction dir: {error}"))?
-        .filter_map(Result::ok)
-        .find(|entry| entry.path().is_dir())
-        .map(|entry| entry.path())
-        .ok_or_else(|| "runtime archive has no tree directory".to_string())?;
-    let _ = fs::remove_dir_all(&tree);
-    fs::rename(&top, &tree).map_err(|error| format!("cannot activate runtime tree: {error}"))?;
-    let _ = fs::remove_dir_all(&temporary);
-    let node = tree.join("runtime").join(node_name);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if let Ok(metadata) = fs::metadata(&node) {
-            let mut permissions = metadata.permissions();
-            permissions.set_mode(0o755);
-            let _ = fs::set_permissions(&node, permissions);
-        }
-    }
-    fs::write(&marked, b"ok\n").map_err(|error| format!("cannot mark runtime tree: {error}"))?;
-    if !tree.join("scripts").join("mqdh.mjs").is_file() || !node.is_file() {
-        return Err("extracted runtime tree is incomplete".to_string());
-    }
-    log_line(home, &format!("runtime: ready {}", tree.display()));
-    Ok((tree, node))
-}
-
 /// Locate a bundled runtime archive beside the executable (deb/windows layout).
-fn resolve_runtime(home: &Path, app: Option<&tauri::AppHandle>, executable: &Path) -> Result<(PathBuf, PathBuf), String> {
+fn resolve_runtime(
+    home: &Path,
+    app: Option<&tauri::AppHandle>,
+    executable: &Path,
+    on_status: &dyn Fn(&str),
+) -> Result<(PathBuf, PathBuf), String> {
     if let Some(value) = std::env::var_os("MQDH_TAURI_TREE") {
         let tree = PathBuf::from(value);
         let node = if cfg!(windows) { tree.join("runtime").join("node.exe") } else { tree.join("runtime").join("node") };
         if tree.join("scripts").join("mqdh.mjs").is_file() && node.is_file() {
             return Ok((tree, node));
         }
+    }
+    if let Some(value) = option_env!("MQDH_RUNTIME_DEPENDENCY") {
+        let dependency = RuntimeDependency::parse(value)?;
+        let local = std::env::var_os("MQDH_TAURI_RUNTIME_ARCHIVE").map(PathBuf::from);
+        return ensure_runtime(local.as_deref(), Some(&dependency), home, on_status);
     }
     let mut archives: Vec<PathBuf> = Vec::new();
     if let Some(app) = app {
@@ -253,7 +205,7 @@ fn resolve_runtime(home: &Path, app: Option<&tauri::AppHandle>, executable: &Pat
     archives.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources").join("mqdh-runtime.tar.gz"));
     for archive in archives {
         if archive.is_file() {
-            return ensure_runtime(&archive, home);
+            return ensure_runtime(Some(&archive), None, home, on_status);
         }
     }
     Err("bundled MQDH runtime archive is missing from the installation".to_string())
@@ -306,6 +258,15 @@ fn backend_command(node: &Path, tree: &Path, home: &Path) -> Command {
     command
 }
 
+/// Update the static startup splash with the current bootstrap stage.
+fn show_status(window: &tauri::WebviewWindow, message: &str) {
+    let escaped = serde_json::to_string(message).unwrap_or_else(|_| "\"正在准备 MQDH…\"".to_string());
+    let script = format!(
+        "var el = document.querySelector('#status') || document.querySelector('p'); if (el) el.textContent = {escaped};"
+    );
+    let _ = window.eval(&script);
+}
+
 /// Render a static startup error inside the window without a second page build.
 fn show_error(window: &tauri::WebviewWindow, detail: &str) {
     let escaped = serde_json::to_string(detail).unwrap_or_else(|_| "\"启动失败\"".to_string());
@@ -322,7 +283,9 @@ fn run_smoke() -> ! {
     let home = resolve_home();
     let _ = fs::create_dir_all(&home);
     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("mqdh-desktop"));
-    let (tree, node) = match resolve_runtime(&home, None, &exe) {
+    let (tree, node) = match resolve_runtime(&home, None, &exe, &|msg| {
+        eprintln!("mqdh-desktop-smoke: {msg}");
+    }) {
         Ok(value) => value,
         Err(error) => {
             eprintln!("mqdh-desktop-smoke: FAIL {error}");
@@ -400,6 +363,52 @@ fn run_smoke() -> ! {
     }
 }
 
+fn start_workbench(app: &tauri::AppHandle, window: &tauri::WebviewWindow, state: &ShellState) -> Result<(), String> {
+    let executable = std::env::current_exe().map_err(|error| error.to_string())?;
+    fs::create_dir_all(&state.home).map_err(|error| error.to_string())?;
+    let (tree, node) = resolve_runtime(&state.home, Some(app), &executable, &|msg| {
+        show_status(window, msg);
+    })?;
+    let (stdout, stderr) = {
+        let mut slot = state.child.lock().map_err(|error| error.to_string())?;
+        if state.stopping.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        let mut child = backend_command(&node, &tree, &state.home).spawn()
+            .map_err(|error| format!("cannot start the MQDH backend: {error}"))?;
+        let pipes = (child.stdout.take(), child.stderr.take());
+        *slot = Some(child);
+        pipes
+    };
+    let (ready, signal) = mpsc::channel();
+    if let Some(stdout) = stdout {
+        let home = state.home.clone();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                log_line(&home, &format!("backend: {line}"));
+                if let Some(url) = extract_url(&line) {
+                    if let Some(port) = Url::parse(&url).ok().and_then(|url| url.port()) {
+                        let _ = ready.send((url, port));
+                    }
+                }
+            }
+        });
+    }
+    if let Some(stderr) = stderr {
+        let home = state.home.clone();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                log_line(&home, &format!("backend stderr: {line}"));
+            }
+        });
+    }
+    let (url, port) = signal.recv_timeout(READY_TIMEOUT).map_err(|_| "本地服务在 120 秒内未就绪")?;
+    state.port.store(port, Ordering::SeqCst);
+    log_line(&state.home, &format!("ready: origin=http://{LOOPBACK}:{port}"));
+    let url = serde_json::to_string(&url).map_err(|error| error.to_string())?;
+    window.eval(&format!("window.location.replace({url});")).map_err(|error| error.to_string())
+}
+
 fn main() {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     if arguments.iter().any(|argument| argument == "--version" || argument == "-V") {
@@ -409,10 +418,6 @@ fn main() {
     if arguments.iter().any(|argument| argument == "--smoke") {
         run_smoke();
     }
-    // Window startup never handles smoke; the branch is kept false so the
-    // shared setup below has one code path.
-    let smoke = false;
-
     let builder = tauri::Builder::default().plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
         if let Some(window) = app.get_webview_window("main") {
             let _ = window.show();
@@ -423,103 +428,16 @@ fn main() {
 
     let app = builder
         .setup(move |app| {
-            let home = resolve_home();
-            let executable = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("mqdh-desktop"));
-            let (tree, node) = match resolve_runtime(&home, Some(app.handle()), &executable) {
-                Ok(value) => value,
-                Err(error) => {
-                    log_line(&home, &format!("startup: {error}"));
-                    if smoke {
-                        eprintln!("mqdh-desktop-smoke: FAIL {error}");
-                        std::process::exit(1);
-                    }
-                    return Err(std::io::Error::new(std::io::ErrorKind::Other, error).into());
-                }
-            };
-            if let Err(error) = fs::create_dir_all(&home) {
-                return Err(std::io::Error::new(std::io::ErrorKind::Other, format!("cannot create MQDH_HOME {}: {error}", home.display())).into());
-            }
-
             let state = Arc::new(ShellState {
                 child: Mutex::new(None),
                 port: AtomicU16::new(0),
-                home: home.clone(),
-                tree: tree.clone(),
+                home: resolve_home(),
+                stopping: AtomicBool::new(false),
             });
             app.manage(state.clone());
-            log_line(
-                &home,
-                &format!("startup: version={VERSION} tree={} node={}", tree.display(), node.display()),
-            );
-
-            let mut command = backend_command(&node, &tree, &home);
-            let mut child = match command.spawn() {
-                Ok(child) => child,
-                Err(error) => {
-                    log_line(&home, &format!("spawn failed: {error}"));
-                    if smoke {
-                        eprintln!("mqdh-desktop-smoke: FAIL spawn {error}");
-                        std::process::exit(1);
-                    }
-                    return Err(std::io::Error::new(std::io::ErrorKind::Other, format!("cannot start the MQDH backend: {error}")).into());
-                }
-            };
-            let stdout = child.stdout.take();
-            let stderr = child.stderr.take();
-            *state.child.lock().expect("backend mutex") = Some(child);
-
-            let (ready_tx, ready_rx) = mpsc::channel::<String>();
-            let state_for_stdout = state.clone();
-            if let Some(stdout) = stdout {
-                std::thread::spawn(move || {
-                    let reader = BufReader::new(stdout);
-                    for line in reader.lines() {
-                        let Ok(line) = line else { break };
-                        let home = state_for_stdout.home.clone();
-                        log_line(&home, &format!("backend: {line}"));
-                        if let Some(url) = extract_url(&line) {
-                            if let Ok(parsed) = Url::parse(&url) {
-                                if let Some(port) = parsed.port() {
-                                    state_for_stdout.port.store(port, Ordering::SeqCst);
-                                    log_line(&home, &format!("ready: origin=http://{LOOPBACK}:{port}"));
-                                    let _ = ready_tx.send(url);
-                                    return;
-                                }
-                            }
-                        }
-                    }
-                });
-            }
-            let state_for_stderr = state.clone();
-            if let Some(stderr) = stderr {
-                std::thread::spawn(move || {
-                    let reader = BufReader::new(stderr);
-                    for line in reader.lines().map_while(Result::ok) {
-                        log_line(&state_for_stderr.home, &format!("backend stderr: {line}"));
-                    }
-                });
-            }
-
-            if smoke {
-                let state = state.clone();
-                std::thread::spawn(move || match ready_rx.recv_timeout(READY_TIMEOUT) {
-                    Ok(_url) => {
-                        println!("mqdh-desktop-smoke: ready origin=http://{LOOPBACK}:{}", state.port.load(Ordering::SeqCst));
-                        state.stop();
-                        std::process::exit(0);
-                    }
-                    Err(_) => {
-                        log_line(&state.home, "smoke: readiness timeout");
-                        eprintln!("mqdh-desktop-smoke: FAIL readiness timeout");
-                        state.stop();
-                        std::process::exit(1);
-                    }
-                });
-                return Ok(());
-            }
 
             let navigation_state = state.clone();
-            let window = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("ui/index.html".into()))
+            let window = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
                 .title("MQDH")
                 .inner_size(1280.0, 860.0)
                 .min_inner_size(760.0, 560.0)
@@ -544,19 +462,11 @@ fn main() {
                 })
                 .build()?;
 
-            let window_for_ready = window.clone();
-            let state_for_ready = state.clone();
+            let handle = app.handle().clone();
             std::thread::spawn(move || {
-                match ready_rx.recv_timeout(READY_TIMEOUT) {
-                    Ok(url) => {
-                        let json = serde_json::to_string(&url).unwrap_or_default();
-                        let script = format!("window.location.replace({json});");
-                        let _ = window_for_ready.eval(&script);
-                    }
-                    Err(_) => {
-                        log_line(&state_for_ready.home, "startup: readiness timeout");
-                        show_error(&window_for_ready, "本地服务在 120 秒内未就绪");
-                    }
+                if let Err(error) = start_workbench(&handle, &window, &state) {
+                    log_line(&state.home, &format!("startup: {error}"));
+                    show_error(&window, &error);
                 }
             });
 

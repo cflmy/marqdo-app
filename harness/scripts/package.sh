@@ -33,7 +33,7 @@ mkdir -p "$app"
 tar -C "$root" -cf - \
     --exclude=.git --exclude=.ci --exclude=.integration-work --exclude=.issue-work \
     --exclude=.app-verify --exclude=.dsh-build --exclude=.scratch --exclude=.build \
-    --exclude=src-tauri/target --exclude=src-tauri/resources \
+    --exclude=src-tauri/target --exclude=src-tauri/resources --exclude=src-tauri/runtime-dependency.json \
     --exclude=node_modules/.cache --exclude='*.log' --exclude='*.tsbuildinfo' . | tar -C "$app" -xf -
 
 source_sha="${MQDH_SOURCE_SHA:-$(git rev-parse HEAD)}"

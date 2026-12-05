@@ -738,12 +738,17 @@ export class BootstrapManager {
     const target = (await detectPlatform(this.#layout.home)).target
     let marketError: string | null = null
     let market: Awaited<ReturnType<MarketIndexService['refresh']>> | null = null
-    if (directory === undefined) {
-      try {
-        market = await this.#runtime.market.refresh()
-      } catch (error) {
-        marketError = error instanceof Error ? error.message : String(error)
+    let marketAttempted = false
+    const ensureMarket = async (): Promise<Awaited<ReturnType<MarketIndexService['refresh']>> | null> => {
+      if (!marketAttempted) {
+        marketAttempted = true
+        try {
+          market = await this.#runtime.market.refresh()
+        } catch (error) {
+          marketError = error instanceof Error ? error.message : String(error)
+        }
       }
+      return market
     }
     for (const component of ['knowledge', 'view'] as const) {
       if (!force && tools[component]?.installed === true && tools[component]?.status === 'ok') continue
@@ -765,20 +770,36 @@ export class BootstrapManager {
             status: 'ok', code: null, detail: `${installed.tag} · ${installed.sourceSha ?? 'source sha unknown'}`,
           }
         } else {
-          if (marketError !== null || market === null) {
-            throw new BootstrapError('bootstrap.market_unavailable', `market refresh failed: ${marketError ?? 'no projection'}`)
-          }
-          const entry = market.entries.find(candidate => (
-            candidate.kind === 'tool' && (candidate.id === `marqdo-${component}` || candidate.manifest.tools.includes(component))
-          ))
-          if (entry === undefined) {
-            throw new BootstrapError('bootstrap.tool_not_found', `market has no tool entry for ${component}`)
-          }
-          const installed = await this.#installMarketToolWithRetry(entry.key)
-          tools[component] = {
-            command: installed.command ?? component, installed: true, version: installed.active_version ?? entry.version,
-            tag: installed.active_version ?? entry.version, status: 'ok', code: null,
-            detail: `${entry.version} · ${entry.source_sha ?? 'source sha unknown'} · ${entry.source_label}`,
+          try {
+            const installed = await this.#installToolWithRetry(component, undefined)
+            tools[component] = {
+              command: installed.command, installed: true, version: installed.version, tag: installed.tag,
+              status: 'ok', code: null, detail: `${installed.tag} · ${installed.sourceSha ?? 'source sha unknown'}`,
+            }
+          } catch (directError) {
+            if (directError instanceof ReleaseError && (directError.code === 'no_candidate' || directError.code === 'no_asset')) {
+              tools[component] = {
+                command: component, installed: false, version: null, tag: null,
+                status: 'skipped', code: 'bootstrap.tool_unavailable',
+                detail: directError.message,
+              }
+            } else {
+              const currentMarket = await ensureMarket()
+              if (marketError === null && currentMarket !== null) {
+                const entry = currentMarket.entries.find(candidate => (
+                  candidate.kind === 'tool' && (candidate.id === `marqdo-${component}` || candidate.manifest.tools.includes(component))
+                ))
+                if (entry === undefined) throw directError
+                const installed = await this.#installMarketToolWithRetry(entry.key)
+                tools[component] = {
+                  command: installed.command ?? component, installed: true, version: installed.active_version ?? entry.version,
+                  tag: installed.active_version ?? entry.version, status: 'ok', code: null,
+                  detail: `${entry.version} · ${entry.source_sha ?? 'source sha unknown'} · ${entry.source_label}`,
+                }
+              } else {
+                throw directError
+              }
+            }
           }
         }
       } catch (error) {

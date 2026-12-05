@@ -10,7 +10,7 @@
  * @module @marqdo/mqdh-harness/core/tar
  */
 
-import { gunzipSync } from 'node:zlib'
+import { gunzipSync, inflateRawSync } from 'node:zlib'
 import { randomBytes } from 'node:crypto'
 import { chmod, mkdir, open, rename, unlink } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
@@ -195,25 +195,8 @@ export function readTar(tar: Buffer, limits: ArchiveLimits = DEFAULT_ARCHIVE_LIM
   return entries
 }
 
-/**
- * Decompress and safely extract a `.tar.gz` into an empty destination.
- * @param gzip - compressed archive bytes.
- * @param destination - absolute destination directory.
- * @param limits - extraction limits.
- * @returns the regular files written.
- */
-export async function extractTarGz(
-  gzip: Buffer,
-  destination: string,
-  limits: ArchiveLimits = DEFAULT_ARCHIVE_LIMITS,
-): Promise<ExtractedFile[]> {
-  let tar: Buffer
-  try {
-    tar = gunzipSync(gzip, { maxOutputLength: limits.maxTarBytes })
-  } catch (error) {
-    throw new Error(`tar.gz: cannot decompress: ${error instanceof Error ? error.message : String(error)}`)
-  }
-  const entries = readTar(tar, limits)
+/** Write validated archive entries atomically into the destination directory. */
+async function writeEntries(entries: readonly Entry[], destination: string): Promise<ExtractedFile[]> {
   const written: ExtractedFile[] = []
   for (const entry of entries) {
     const target = join(destination, entry.path)
@@ -241,4 +224,121 @@ export async function extractTarGz(
     written.push({ path: entry.path, size: entry.size })
   }
   return written
+}
+
+/**
+ * Decompress and safely extract a `.tar.gz` into an empty destination.
+ * @param gzip - compressed archive bytes.
+ * @param destination - absolute destination directory.
+ * @param limits - extraction limits.
+ * @returns the regular files written.
+ */
+export async function extractTarGz(
+  gzip: Buffer,
+  destination: string,
+  limits: ArchiveLimits = DEFAULT_ARCHIVE_LIMITS,
+): Promise<ExtractedFile[]> {
+  let tar: Buffer
+  try {
+    tar = gunzipSync(gzip, { maxOutputLength: limits.maxTarBytes })
+  } catch (error) {
+    throw new Error(`tar.gz: cannot decompress: ${error instanceof Error ? error.message : String(error)}`)
+  }
+  const entries = readTar(tar, limits)
+  return await writeEntries(entries, destination)
+}
+
+/** Read all entries from a ZIP buffer, enforcing the same safety policy as tar. */
+export function readZip(zip: Buffer, limits: ArchiveLimits = DEFAULT_ARCHIVE_LIMITS): Entry[] {
+  let eocd = -1
+  const minOffset = Math.max(0, zip.length - 65_557)
+  for (let pos = zip.length - 22; pos >= minOffset; pos--) {
+    if (zip.readUInt32LE(pos) === 0x06054b50) {
+      eocd = pos
+      break
+    }
+  }
+  if (eocd === -1) throw new Error('zip: end of central directory not found')
+  const entryCount = zip.readUInt16LE(eocd + 10)
+  const cdSize = zip.readUInt32LE(eocd + 12)
+  const cdOffset = zip.readUInt32LE(eocd + 16)
+  if (cdOffset + cdSize > zip.length) throw new Error('zip: central directory out of bounds')
+  const entries: Entry[] = []
+  const seen = new Set<string>()
+  let offset = cdOffset
+  let total = 0
+  for (let index = 0; index < entryCount; index++) {
+    if (offset + 46 > cdOffset + cdSize || zip.readUInt32LE(offset) !== 0x02014b50) {
+      throw new Error('zip: invalid central directory header')
+    }
+    const flags = zip.readUInt16LE(offset + 8)
+    const method = zip.readUInt16LE(offset + 10)
+    const compressedSize = zip.readUInt32LE(offset + 20)
+    const uncompressedSize = zip.readUInt32LE(offset + 24)
+    const nameLen = zip.readUInt16LE(offset + 28)
+    const extraLen = zip.readUInt16LE(offset + 30)
+    const commentLen = zip.readUInt16LE(offset + 32)
+    const externalAttr = zip.readUInt32LE(offset + 38)
+    const localOffset = zip.readUInt32LE(offset + 42)
+    if ((flags & 0x1) !== 0) throw new Error('zip: encrypted entries are not supported')
+    const rawName = zip.subarray(offset + 46, offset + 46 + nameLen).toString('utf8')
+    offset += 46 + nameLen + extraLen + commentLen
+    const mode = (externalAttr >>> 16) & 0o170000
+    if (mode === 0o120000) throw new Error(`zip: symlink entry is not accepted: ${rawName}`)
+    const directory = rawName.endsWith('/') || mode === 0o040000
+    const path = checkPath(rawName, limits)
+    const key = path.toLowerCase()
+    if (seen.has(key)) throw new Error(`zip: duplicate path (case/NFC): ${path}`)
+    seen.add(key)
+    if (directory) {
+      entries.push({ path, size: 0, body: Buffer.alloc(0), directory: true, executable: false })
+      continue
+    }
+    if (uncompressedSize > limits.maxFileBytes) throw new Error(`zip: file too large: ${path}`)
+    total += uncompressedSize
+    if (total > limits.maxTotalBytes) throw new Error('zip: total extracted size exceeds the limit')
+    if (localOffset + 30 > zip.length || zip.readUInt32LE(localOffset) !== 0x04034b50) {
+      throw new Error(`zip: invalid local header for ${path}`)
+    }
+    const localNameLen = zip.readUInt16LE(localOffset + 26)
+    const localExtraLen = zip.readUInt16LE(localOffset + 28)
+    const dataStart = localOffset + 30 + localNameLen + localExtraLen
+    const dataEnd = dataStart + compressedSize
+    if (dataEnd > zip.length) throw new Error(`zip: truncated data for ${path}`)
+    const compressed = zip.subarray(dataStart, dataEnd)
+    let body: Buffer
+    if (method === 0) {
+      body = Buffer.from(compressed)
+    } else if (method === 8) {
+      body = inflateRawSync(compressed, { maxOutputLength: limits.maxFileBytes })
+    } else {
+      throw new Error(`zip: unsupported compression method ${method} for ${path}`)
+    }
+    if (body.length !== uncompressedSize) throw new Error(`zip: size mismatch for ${path}`)
+    const executable = (((externalAttr >>> 16) & 0o111) !== 0) || path.endsWith('.exe')
+    entries.push({ path, size: body.length, body, directory: false, executable })
+    if (entries.length > limits.maxEntries) throw new Error('zip: entry count exceeds the limit')
+  }
+  if (entries.length === 0) throw new Error('zip: archive has no entries')
+  return entries
+}
+
+/** Safely extract a `.zip` archive into an empty destination. */
+export async function extractZip(
+  zip: Buffer,
+  destination: string,
+  limits: ArchiveLimits = DEFAULT_ARCHIVE_LIMITS,
+): Promise<ExtractedFile[]> {
+  return await writeEntries(readZip(zip, limits), destination)
+}
+
+/** Extract either `.tar.gz` or `.zip` according to archive filename. */
+export async function extractArchive(
+  bytes: Buffer,
+  filename: string,
+  destination: string,
+  limits: ArchiveLimits = DEFAULT_ARCHIVE_LIMITS,
+): Promise<ExtractedFile[]> {
+  if (filename.toLowerCase().endsWith('.zip')) return await extractZip(bytes, destination, limits)
+  return await extractTarGz(bytes, destination, limits)
 }
