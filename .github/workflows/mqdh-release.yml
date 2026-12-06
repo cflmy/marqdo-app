@@ -50,9 +50,9 @@ jobs:
       fail-fast: false
       matrix:
         platform: [ubuntu-24.04, windows-2022, macos-15]
-    uses: cflmy/marqdo/.github/workflows/mqdh-native.yml@16f2c9d735f00c443026a7a9ad5366436b5f069d
+    uses: cflmy/marqdo/.github/workflows/mqdh-native.yml@fdcf5cef49a7581f2a500cee0b7097231bccbf22
     with:
-      root_ref: 16f2c9d735f00c443026a7a9ad5366436b5f069d
+      root_ref: fdcf5cef49a7581f2a500cee0b7097231bccbf22
       app_ref: ${{ github.sha }}
       platform: ${{ matrix.platform }}
       version: ${{ needs.validate.outputs.version }}
@@ -66,7 +66,7 @@ jobs:
     if: ${{ always() && inputs.publish && needs.validate.result == 'success' }}
     permissions:
       contents: write
-    uses: cflmy/marqdo/.github/workflows/release.yml@16f2c9d735f00c443026a7a9ad5366436b5f069d
+    uses: cflmy/marqdo/.github/workflows/release.yml@fdcf5cef49a7581f2a500cee0b7097231bccbf22
     with:
       tag: mqdh-v${{ needs.validate.outputs.version }}
       version: ${{ needs.validate.outputs.version }}

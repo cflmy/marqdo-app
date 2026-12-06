@@ -592,11 +592,15 @@ fn main() {
 
             let navigation_state = state.clone();
             let new_window_state = state.clone();
-            WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+            let mut window_builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
                 .title("MQDH")
                 .inner_size(1280.0, 860.0)
                 .min_inner_size(760.0, 560.0)
-                .center()
+                .center();
+            if let Some(icon) = app.default_window_icon() {
+                window_builder = window_builder.icon(icon.clone())?;
+            }
+            window_builder
                 .on_navigation(move |url| {
                     let port = navigation_state.port.load(Ordering::SeqCst);
                     let allowed = is_allowed_navigation(url, port);

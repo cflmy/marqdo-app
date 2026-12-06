@@ -20,7 +20,7 @@ import { test } from 'node:test'
 import { NetworkAudit } from '../src/network/audit.ts'
 import { EgressClient, NetworkError } from '../src/network/client.ts'
 import {
-  bypassProxy, classifyUrl, defaultNetworkConfig, isPrivateAddress, loadNetworkConfig,
+  bypassProxy, classifyUrl, defaultNetworkConfig, isFakeIpTunnelAddress, isPrivateAddress, loadNetworkConfig,
 } from '../src/network/policy.ts'
 import type { NetworkConfig } from '../src/network/policy.ts'
 import { ensureMdhHome } from '../src/core/home.ts'
@@ -67,12 +67,29 @@ function signCertificate(directory: string, certificate: { caFile: string; key: 
 test('default policy admits only the release authority and refuses private destinations', () => {
   const config = defaultNetworkConfig()
   assert.equal(classifyUrl(new URL('https://git.cflmy.cn/x'), 'release', config).allowed, true)
+  assert.equal(classifyUrl(new URL('https://gitee.com/cflmy/marqdo-cli/releases/download/v3.1.0-beta.1/x.zip'), 'release', config).allowed, true)
+  assert.equal(classifyUrl(new URL('https://foruda.gitee.com/attach_file/123/x.zip'), 'release', config).allowed, true)
+  assert.equal(classifyUrl(new URL('https://gitee.com/cflmy/marqdo-cli/releases/download/v3.1.0-beta.1/x.zip'), 'model', config).allowed, false)
   assert.equal(classifyUrl(new URL('https://evil.example/x'), 'release', config).allowed, false)
   assert.equal(classifyUrl(new URL('https://git.cflmy.cn/x'), 'issue', config).allowed, true)
   assert.equal(classifyUrl(new URL('https://git.cflmy.cn/x'), 'model', config).allowed, false)
   assert.equal(classifyUrl(new URL('http://git.cflmy.cn/x'), 'release', config).code, 'scheme_denied')
   assert.equal(classifyUrl(new URL('https://127.0.0.1/x'), 'release', config).code, 'private_address_denied')
+  assert.equal(classifyUrl(new URL('https://198.18.0.93/x'), 'release', config).code, 'private_address_denied')
   assert.equal(classifyUrl(new URL('https://169.254.169.254/latest'), 'release', config).code, 'metadata_address_denied')
+  assert.equal(isFakeIpTunnelAddress('198.18.0.93'), true)
+  assert.equal(isFakeIpTunnelAddress('198.19.255.1'), true)
+  assert.equal(isFakeIpTunnelAddress('::ffff:198.18.0.93'), true)
+  assert.equal(isFakeIpTunnelAddress('fc00::1'), true)
+  assert.equal(isFakeIpTunnelAddress('198.20.0.1'), false)
+  assert.equal(isFakeIpTunnelAddress('10.0.0.1'), false)
+  assert.equal(isFakeIpTunnelAddress('172.16.0.1'), false)
+  assert.equal(isFakeIpTunnelAddress('192.168.1.1'), false)
+  assert.equal(isFakeIpTunnelAddress('127.0.0.1'), false)
+  assert.equal(isFakeIpTunnelAddress('169.254.169.254'), false)
+  assert.equal(isFakeIpTunnelAddress('100.100.100.200'), false)
+  assert.equal(isFakeIpTunnelAddress('fd00::1'), false)
+  assert.equal(isFakeIpTunnelAddress('fd00:ec2::254'), false)
   assert.equal(classifyUrl(new URL('https://git.cflmy.cn/x'), 'release', { ...config, offline: true }).code, 'offline_denied')
   assert.equal(classifyUrl(new URL('https://user:pass@git.cflmy.cn/x'), 'release', config).code, 'userinfo_denied')
   assert.equal(classifyUrl(new URL('file:///etc/passwd'), 'release', config).code, 'scheme_denied')

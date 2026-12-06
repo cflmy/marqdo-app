@@ -107,6 +107,8 @@ export const PUBLIC_RELEASE_HOSTS = [
   'api.github.com',
   'objects.githubusercontent.com',
   'release-assets.githubusercontent.com',
+  'gitee.com',
+  'foruda.gitee.com',
 ] as const
 
 /** Gitea API root under the default authority. */
@@ -191,6 +193,41 @@ function isPrivateIpv4(address: string): boolean {
   if (a === 192 && b === 0) return true
   if (a === 198 && (b === 18 || b === 19)) return true
   if (a >= 224) return true
+  return false
+}
+
+/**
+ * Whether a resolved IP belongs to a local TUN Fake-IP pool (`198.18.0.0/15`
+ * RFC 2544 or `fc00::/18`, used by Clash/Mihomo/sing-box/Surge TUN mode).
+ *
+ * Never matches real LAN (`10/8`, `172.16/12`, `192.168/16`, `fd00::/8`),
+ * loopback (`127/8`, `::1`), CGNAT (`100.64/10`), or cloud metadata
+ * (`169.254/16`, `100.100.100.200`, `fd00:ec2::254`). Literal IP URLs in these
+ * ranges remain refused by {@link classifyUrl}; this exemption applies only
+ * when an admitted HTTPS domain name resolves through a local TUN DNS stub
+ * with full TLS certificate & hostname verification.
+ */
+export function isFakeIpTunnelAddress(address: string): boolean {
+  const bare = bareHost(address)
+  if (isIP(bare) === 4) {
+    const [a, b] = bare.split('.').map(part => Number.parseInt(part, 10))
+    return a === 198 && (b === 18 || b === 19)
+  }
+  if (isIP(bare) === 6) {
+    const lower = bare.toLowerCase()
+    const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(lower)
+    if (mapped?.[1] !== undefined) return isFakeIpTunnelAddress(mapped[1])
+    // Strict `fc00::/18` (first hextet `fc00` and second hextet `0x0000..0x3fff`,
+    // excluding `fd00::/8` ULA LANs).
+    const first = lower.split(':')[0] ?? ''
+    if (first === 'fc00') {
+      const rest = lower.slice(first.length)
+      if (rest.startsWith('::')) return true
+      const second = lower.split(':')[1] ?? ''
+      const value = Number.parseInt(second, 16)
+      return !Number.isNaN(value) && value >= 0 && value <= 0x3fff
+    }
+  }
   return false
 }
 

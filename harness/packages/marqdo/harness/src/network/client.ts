@@ -17,7 +17,7 @@ import { Agent as HttpAgent, request as httpRequest } from 'node:http'
 import type { ClientRequest, IncomingHttpHeaders, IncomingMessage } from 'node:http'
 import { request as httpsRequest } from 'node:https'
 import type { RequestOptions } from 'node:https'
-import { connect as netConnect } from 'node:net'
+import { connect as netConnect, isIP } from 'node:net'
 import type { Socket } from 'node:net'
 import { dirname, join } from 'node:path'
 import { connect as tlsConnect } from 'node:tls'
@@ -28,7 +28,7 @@ import { NetworkAudit } from './audit.ts'
 import type { AuditEntry } from './audit.ts'
 import {
   applyMirror, authorityOf, bypassProxy, classifyUrl,
-  isPrivateAddress, loadNetworkConfig,
+  isFakeIpTunnelAddress, isPrivateAddress, loadNetworkConfig,
 } from './policy.ts'
 import type { NetworkConfig, NetworkPurpose, UrlClassification } from './policy.ts'
 
@@ -524,8 +524,9 @@ export class EgressClient {
       (error: unknown) => { throw mapTransportError(error) },
     )
     if (addresses.length === 0) throw new NetworkError('dns_failed', `no address for ${host}`, { retryable: true })
+    const fakeIpAllowed = target.protocol === 'https:' && isIP(host) === 0
     for (const entry of addresses) {
-      if (isPrivateAddress(entry.address) && !privateAllowed) {
+      if (isPrivateAddress(entry.address) && !privateAllowed && !(fakeIpAllowed && isFakeIpTunnelAddress(entry.address))) {
         throw new NetworkError('private_address_denied', `${host} resolves to private address ${entry.address}`)
       }
     }
@@ -555,6 +556,7 @@ export class EgressClient {
     purpose: NetworkPurpose
     mirror: boolean
   }): Promise<StreamHandle> {
+    if (options.signal?.aborted) throw new NetworkError('aborted', 'request was cancelled')
     const started = performance.now()
     const classification = classifyUrl(target, options.purpose, this.config)
     if (!classification.allowed) throw new NetworkError(classification.code, classification.reason)

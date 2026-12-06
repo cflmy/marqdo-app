@@ -101,4 +101,6 @@ test('all three native platform build scripts verify overwrite upgrade and MQDH_
   }
   // Windows staging script must explicitly enforce zero reparse points.
   assert.match(stageWin, /ReparsePoint/i)
+  // Windows build script must verify installer, installed binary, and shortcut icons.
+  assert.match(windows, /verify-windows-icons\.ps1/)
 })

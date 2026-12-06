@@ -10,6 +10,9 @@
  * @module @marqdo/mqdh-harness/ecosystem/sources
  */
 
+import { randomBytes } from 'node:crypto'
+import { mkdir, rename, rm } from 'node:fs/promises'
+import { dirname, join } from 'node:path'
 import type { EgressClient } from '../network/client.ts'
 import { NetworkError } from '../network/client.ts'
 import { DEFAULT_AUTHORITY } from '../network/policy.ts'
@@ -323,6 +326,214 @@ export interface DownloadResult {
   readonly sha256: string
 }
 
+/** Head-start given to primary GitHub before hedging with the byte-identical Gitee mirror. */
+const GITHUB_HEDGE_DELAY_MS = 2_500
+
+/**
+ * Derive the official byte-identical Gitee mirror URL for an official GitHub
+ * release asset under `https://github.com/cflmy/<repo>/releases/download/...`.
+ */
+export function giteeMirrorUrl(githubUrl: string): string | null {
+  const match = /^https:\/\/github\.com\/cflmy\/([a-z0-9-]+)\/releases\/download\/(.+)$/.exec(githubUrl)
+  if (!match) return null
+  return `https://gitee.com/cflmy/${match[1]}/releases/download/${match[2]}`
+}
+
+/** Whether a network failure is a transport/availability failure eligible for Gitee mirror fallback. */
+function isMirrorFallbackError(error: unknown, signal?: AbortSignal): boolean {
+  if (signal?.aborted) return false
+  if (!(error instanceof NetworkError)) return false
+  if (error.code === 'digest_mismatch' || error.code === 'too_large' || error.code === 'offline_denied'
+    || error.code === 'host_denied' || error.code === 'scheme_denied' || error.code === 'private_address_denied'
+    || error.code === 'metadata_address_denied' || error.code === 'aborted') {
+    return false
+  }
+  return error.retryable
+    || error.code === 'connection_reset'
+    || error.code === 'timeout'
+    || error.code === 'dns_failed'
+    || error.code === 'connect_refused'
+    || error.code === 'transport_failed'
+    || error.code === 'tls_error'
+    || error.code === 'proxy_tunnel_rejected'
+    || error.code === 'http_429'
+    || error.code.startsWith('http_5')
+}
+
+/** Map a NetworkError into a ReleaseError while preserving non-network errors. */
+function toReleaseError(error: unknown): unknown {
+  return error instanceof NetworkError ? new ReleaseError(error.code, error.message) : error
+}
+
+/**
+ * Download one verified URL with hedged Gitee byte-mirror fallback.
+ *
+ * Primary GitHub is tried first with a short head-start. If GitHub fails with a
+ * transport/availability error (e.g. ECONNRESET in direct Mainland China) or has
+ * not completed within the hedge window (e.g. slow/stalled CDN trickle), the
+ * official byte-identical Gitee mirror is launched in parallel. Whichever stream
+ * completes and passes exact SHA-256 and byte-size verification first wins,
+ * aborting the slower attempt. Integrity mismatches and policy denials fail closed.
+ */
+async function downloadWithGiteeFallback(options: {
+  readonly url: string
+  readonly destination: string
+  readonly sha256: string
+  readonly size: number | null
+  readonly network: EgressClient
+  readonly onProgress?: ((progress: { received: number; total: number | null }) => void) | undefined
+  readonly signal?: AbortSignal | undefined
+  readonly hedgeDelayMs?: number | undefined
+}): Promise<DownloadResult> {
+  const fallback = options.network.config.offline ? null : giteeMirrorUrl(options.url)
+  if (fallback === null) {
+    try {
+      const result = await options.network.download({
+        purpose: 'release',
+        url: options.url,
+        destination: options.destination,
+        sha256: options.sha256,
+        ...(options.size === null ? {} : { size: options.size }),
+        ...(options.onProgress === undefined ? {} : { onProgress: options.onProgress }),
+        ...(options.signal === undefined ? {} : { signal: options.signal }),
+      })
+      return { path: result.path, size: result.size, sha256: result.sha256 }
+    } catch (error) {
+      throw toReleaseError(error)
+    }
+  }
+
+  const destDir = dirname(options.destination)
+  await mkdir(destDir, { recursive: true, mode: 0o700 })
+  const nonce = randomBytes(6).toString('hex')
+  const primaryTmp = join(destDir, `.${nonce}-primary.dl`)
+  const mirrorTmp = join(destDir, `.${nonce}-mirror.dl`)
+  const primaryCtrl = new AbortController()
+  const mirrorCtrl = new AbortController()
+  const onOuterAbort = (): void => {
+    primaryCtrl.abort()
+    mirrorCtrl.abort()
+  }
+  if (options.signal?.aborted) {
+    onOuterAbort()
+  } else {
+    options.signal?.addEventListener('abort', onOuterAbort, { once: true })
+  }
+
+  let maxReported = 0
+  const reportProgress = options.onProgress === undefined
+    ? undefined
+    : (progress: { received: number; total: number | null }): void => {
+        if (progress.received >= maxReported) {
+          maxReported = progress.received
+          options.onProgress?.(progress)
+        }
+      }
+
+  const pendingAttempts: Promise<unknown>[] = []
+  let settled = false
+  let primaryFailed = false
+  let primaryError: unknown = null
+  let mirrorStarted = false
+  let mirrorFailed = false
+  let mirrorError: unknown = null
+  let hedgeTimer: ReturnType<typeof setTimeout> | null = null
+
+  const clearHedge = (): void => {
+    if (hedgeTimer !== null) {
+      clearTimeout(hedgeTimer)
+      hedgeTimer = null
+    }
+  }
+
+  try {
+    const winner = await new Promise<DownloadResult>((resolve, reject) => {
+      const finishSuccess = (result: { path: string; size: number; sha256: string }, loser: AbortController): void => {
+        if (settled) return
+        settled = true
+        clearHedge()
+        loser.abort()
+        void rename(result.path, options.destination).then(
+          () => resolve({ path: options.destination, size: result.size, sha256: result.sha256 }),
+          (renameErr: unknown) => reject(renameErr),
+        )
+      }
+
+      const failSettled = (error: unknown): void => {
+        if (settled) return
+        settled = true
+        clearHedge()
+        primaryCtrl.abort()
+        mirrorCtrl.abort()
+        reject(toReleaseError(error))
+      }
+
+      const launchMirror = (): void => {
+        if (mirrorStarted || settled || options.signal?.aborted) return
+        mirrorStarted = true
+        const attempt = options.network.download({
+          purpose: 'release',
+          url: fallback,
+          destination: mirrorTmp,
+          sha256: options.sha256,
+          ...(options.size === null ? {} : { size: options.size }),
+          signal: mirrorCtrl.signal,
+          ...(reportProgress === undefined ? {} : { onProgress: reportProgress }),
+        }).then(
+          (result) => finishSuccess(result, primaryCtrl),
+          (error: unknown) => {
+            mirrorFailed = true
+            mirrorError = error
+            if (settled) return
+            if (primaryFailed) {
+              failSettled(primaryError ?? error)
+            }
+          },
+        )
+        pendingAttempts.push(attempt)
+      }
+
+      const primaryAttempt = options.network.download({
+        purpose: 'release',
+        url: options.url,
+        destination: primaryTmp,
+        sha256: options.sha256,
+        ...(options.size === null ? {} : { size: options.size }),
+        signal: primaryCtrl.signal,
+        ...(reportProgress === undefined ? {} : { onProgress: reportProgress }),
+      }).then(
+        (result) => finishSuccess(result, mirrorCtrl),
+        (error: unknown) => {
+          primaryFailed = true
+          primaryError = error
+          clearHedge()
+          if (settled) return
+          if (!isMirrorFallbackError(error, options.signal)) {
+            failSettled(error)
+            return
+          }
+          if (mirrorStarted) {
+            if (mirrorFailed) failSettled(mirrorError ?? error)
+          } else {
+            launchMirror()
+          }
+        },
+      )
+      pendingAttempts.push(primaryAttempt)
+
+      const delay = options.hedgeDelayMs ?? GITHUB_HEDGE_DELAY_MS
+      hedgeTimer = setTimeout(launchMirror, delay)
+    })
+    return winner
+  } finally {
+    clearHedge()
+    options.signal?.removeEventListener('abort', onOuterAbort)
+    await Promise.allSettled(pendingAttempts)
+    await rm(primaryTmp, { force: true }).catch(() => undefined)
+    await rm(mirrorTmp, { force: true }).catch(() => undefined)
+  }
+}
+
 /**
  * Download one verified component asset.
  * @param candidate - discovered candidate.
@@ -342,21 +553,15 @@ export async function downloadAsset(
   if (!trustedPublic && !candidate.assetUrl.startsWith(`${authority}/`)) {
     throw new ReleaseError('untrusted_url', `refusing to download outside the authority: ${candidate.assetUrl}`)
   }
-  try {
-    const result = await network.download({
-      purpose: 'release',
-      url: candidate.assetUrl,
-      destination,
-      sha256: candidate.assetSha256,
-      ...(candidate.assetSize === null ? {} : { size: candidate.assetSize }),
-      ...(onProgress === undefined ? {} : { onProgress }),
-      ...(signal === undefined ? {} : { signal }),
-    })
-    return { path: result.path, size: result.size, sha256: result.sha256 }
-  } catch (error) {
-    if (error instanceof NetworkError) throw new ReleaseError(error.code, error.message)
-    throw error
-  }
+  return await downloadWithGiteeFallback({
+    url: candidate.assetUrl,
+    destination,
+    sha256: candidate.assetSha256,
+    size: candidate.assetSize,
+    network,
+    onProgress,
+    signal,
+  })
 }
 
 /** Download one verified standalone Stdlib Bundle archive. */
@@ -369,18 +574,12 @@ export async function downloadBundle(
   if (!bundle.assetUrl.startsWith('https://github.com/cflmy/')) {
     throw new ReleaseError('untrusted_url', `refusing to download Std Bundle outside official GitHub releases: ${bundle.assetUrl}`)
   }
-  try {
-    const result = await network.download({
-      purpose: 'release',
-      url: bundle.assetUrl,
-      destination,
-      sha256: bundle.assetSha256,
-      ...(bundle.assetSize === null ? {} : { size: bundle.assetSize }),
-      ...(signal === undefined ? {} : { signal }),
-    })
-    return { path: result.path, size: result.size, sha256: result.sha256 }
-  } catch (error) {
-    if (error instanceof NetworkError) throw new ReleaseError(error.code, error.message)
-    throw error
-  }
+  return await downloadWithGiteeFallback({
+    url: bundle.assetUrl,
+    destination,
+    sha256: bundle.assetSha256,
+    size: bundle.assetSize,
+    network,
+    signal,
+  })
 }

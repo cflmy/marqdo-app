@@ -70,6 +70,8 @@ $installed = Get-ChildItem $installRoot -Filter '*.exe' -Recurse |
   Where-Object { $_.Name -notmatch '^uninstall' } | Select-Object -First 1 -ExpandProperty FullName
 if (-not $installed) { throw "per-user NSIS install has no application executable under $installRoot" }
 Write-Output "build-windows: installed $installed"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/tauri/verify-windows-icons.ps1 -Installer $final -Installed $installed -OutDir $out
+if ($LASTEXITCODE -ne 0) { throw "Windows icon and shortcut verification failed: $LASTEXITCODE" }
 $versionProcess = Start-Process -FilePath $installed -ArgumentList '--version' -PassThru -NoNewWindow
 if (-not $versionProcess.WaitForExit(90000)) { $versionProcess.Kill(); throw 'installed --version timed out' }
 if ($versionProcess.ExitCode -ne 0) { throw "installed --version failed: $($versionProcess.ExitCode)" }
