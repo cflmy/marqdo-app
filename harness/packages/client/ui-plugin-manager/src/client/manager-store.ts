@@ -391,6 +391,8 @@ export interface UpdateState {
 export interface PluginManagerState {
   /** `unavailable` when the Host runs without a managed profile; `error` keeps the last packages. */
   readonly status: 'idle' | 'loading' | 'ready' | 'error' | 'unavailable'
+  /** False when the Host forbids installing or removing third-party packages. */
+  readonly packageInstallAvailable?: boolean
   /**
    * Manual refresh feedback: `refreshing` until reads settle and the 400 ms minimum elapses;
    * `failed` after a failed refresh without cached inventory; otherwise `idle`, including
@@ -1139,6 +1141,7 @@ export class PluginManagerController {
         this.hasCachedInventory = true
         this.patch({
           status: 'ready',
+          packageInstallAvailable: inventory.value.packageInstallAvailable !== false,
           refreshStatus: this.getSnapshot().refreshStatus === 'refreshing' ? 'refreshing' : 'idle',
           packages: sortPackages(bundles.value.map(bundle => packageView(bundle, plugins.value))),
         })

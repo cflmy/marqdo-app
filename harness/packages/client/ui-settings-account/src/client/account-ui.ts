@@ -28,6 +28,14 @@ export interface AccountNotificationsOwnerProps {
   openAccount: () => void
 }
 
+/** Sidebar launcher geometry passed to an optional product brand replacement. */
+export interface AccountLauncherBrandOwnerProps {
+  /** Whether the sidebar is expanded (true) or collapsed to the icon rail (false). */
+  readonly wide: boolean
+  /** Whether an account credential is currently stored. */
+  readonly signedIn: boolean
+}
+
 declare module '@deepseek-ai/cordis' {
   interface Context { accountUi: AccountUi }
   interface Events {
@@ -43,6 +51,8 @@ declare module '@deepseek-ai/cordis' {
 
 declare module '@deepseek-ai/dsh-client-ui-slots' {
   interface SlotMap {
+    /** Optional brand content replacing the avatar/ellipsis inside the sidebar account launcher button. */
+    'settings.launcher.brand': { kind: 'single'; scope: 'root'; owner: AccountLauncherBrandOwnerProps }
     /** Notifications in the row above the account launcher; the contribution owns its markup and lifecycle. */
     'settings.launcher.notifications': { kind: 'single'; scope: 'root'; owner: AccountNotificationsOwnerProps }
   }

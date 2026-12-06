@@ -36,12 +36,14 @@ function compose(): { id: string; disabled?: boolean; config?: Record<string, un
   return tree as never
 }
 
-test('the product bundle disables the Node PTC preset and plugin installation', () => {
+test('the product bundle disables the Node PTC preset and arbitrary third-party plugin installation', () => {
   const rows = compose()
   const byId = new Map(rows.map(row => [row.id, row]))
   assert.equal(byId.get('preset-ptc')?.disabled, true)
-  assert.equal(byId.get('plugin-manager')?.disabled, true)
-  assert.equal(byId.get('ui-plugin-manager')?.disabled, true)
+  assert.notEqual(byId.get('plugin-manager')?.disabled, true)
+  assert.equal(byId.get('plugin-manager')?.config?.allowPackageInstall, false)
+  assert.notEqual(byId.get('ui-plugin-manager')?.disabled, true)
+  assert.equal(byId.get('ui-plugin-manager')?.config?.registryProbeEnabled, false)
   assert.equal(byId.get('ui-brand-official')?.disabled, true)
   assert.ok(byId.has('mqdh-ui'))
   assert.equal(byId.get('tool-plugin-manager')?.disabled, true)

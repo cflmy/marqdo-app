@@ -232,15 +232,22 @@ type ArchiveKind = ReleasedComponent
 function initialSteps(): BootstrapStep[] {
   return [
     { id: 'platform', title: '检测平台与磁盘', status: 'pending', detail: null, code: null, started_at: null, finished_at: null },
-    { id: 'home', title: '检查应用 home 与现有环境', status: 'pending', detail: null, code: null, started_at: null, finished_at: null },
-    { id: 'candidate', title: '解析受信任发行候选', status: 'pending', detail: null, code: null, started_at: null, finished_at: null },
-    { id: 'download', title: '下载到 staging', status: 'pending', detail: null, code: null, started_at: null, finished_at: null },
-    { id: 'activate', title: '校验、smoke 与原子切换', status: 'pending', detail: null, code: null, started_at: null, finished_at: null },
-    { id: 'smoke-runtime', title: '真实 check/call 冒烟', status: 'pending', detail: null, code: null, started_at: null, finished_at: null },
-    { id: 'tools', title: '安装默认 Knowledge/View Tool', status: 'pending', detail: null, code: null, started_at: null, finished_at: null },
-    { id: 'smoke-knowledge', title: '真实知识编译/查询冒烟', status: 'pending', detail: null, code: null, started_at: null, finished_at: null },
-    { id: 'onboard', title: '记录首次启动完成', status: 'pending', detail: null, code: null, started_at: null, finished_at: null },
+    { id: 'home', title: '检查本地运行环境', status: 'pending', detail: null, code: null, started_at: null, finished_at: null },
+    { id: 'candidate', title: '解析官方发行版本', status: 'pending', detail: null, code: null, started_at: null, finished_at: null },
+    { id: 'download', title: '下载 Runtime 发行包', status: 'pending', detail: null, code: null, started_at: null, finished_at: null },
+    { id: 'activate', title: '解压、装配 Std Bundle 并校验', status: 'pending', detail: null, code: null, started_at: null, finished_at: null },
+    { id: 'smoke-runtime', title: '验证 CLI 与标准库可用性', status: 'pending', detail: null, code: null, started_at: null, finished_at: null },
+    { id: 'tools', title: '安装默认工具（Knowledge / View）', status: 'pending', detail: null, code: null, started_at: null, finished_at: null },
+    { id: 'smoke-knowledge', title: '验证本地知识索引', status: 'pending', detail: null, code: null, started_at: null, finished_at: null },
+    { id: 'onboard', title: '完成环境配置', status: 'pending', detail: null, code: null, started_at: null, finished_at: null },
   ]
+}
+
+/** Resolve the default runtime release channel for this application build. */
+export function defaultBootstrapChannel(appVersion = APP_VERSION): ReleaseChannel {
+  const configured = process.env.MQDH_BOOTSTRAP_CHANNEL?.trim()
+  if (configured === 'beta' || configured === 'stable') return configured
+  return appVersion.includes('-') ? 'beta' : 'stable'
 }
 
 /** Empty state for a home that never bootstrapped. */
@@ -250,7 +257,7 @@ export function emptyBootstrapState(): BootstrapState {
     schema_version: 1,
     status: 'never',
     phase: 'idle',
-    channel: 'stable',
+    channel: defaultBootstrapChannel(),
     runtime_channel: null,
     platform: null,
     environment: null,
@@ -281,7 +288,7 @@ async function executable(path: string): Promise<boolean> {
 
 /** Read the configured runtime channel. */
 function envChannel(): ReleaseChannel {
-  return process.env.MQDH_BOOTSTRAP_CHANNEL?.trim() === 'beta' ? 'beta' : 'stable'
+  return defaultBootstrapChannel()
 }
 
 /** Read the configured offline directory. */
@@ -359,6 +366,31 @@ export class BootstrapManager {
   /** The in-memory state of a run currently executing in this process. */
   live(): BootstrapState | null {
     return this.#live
+  }
+
+  /**
+   * Start first-run bootstrap automatically in the background when the home has
+   * no active runtime yet and auto-bootstrap is permitted by policy.
+   *
+   * Never touches the network when `network.offline` is true without an offline
+   * package directory, never loops after a previous failure, and respects
+   * `MQDH_AUTO_BOOTSTRAP=0`.
+   * @returns true when a background bootstrap run was started.
+   */
+  async maybeAutoStart(): Promise<boolean> {
+    if (process.env.MQDH_AUTO_BOOTSTRAP?.trim() === '0') return false
+    if (this.#live?.status === 'running') return false
+    const ecosystem = await this.#runtime.ecosystem.status()
+    if (ecosystem.runtime.installed) return false
+    const existing = await this.#load()
+    if (existing.status !== 'never') return false
+    const offlineDir = envOffline()
+    if (this.#runtime.network.config.offline && offlineDir === undefined) return false
+    void this.run({
+      channel: defaultBootstrapChannel(),
+      ...(offlineDir === undefined ? {} : { offline: offlineDir }),
+    }).catch(() => undefined)
+    return true
   }
 
   /** Load the persisted state, falling back to an empty state. */
@@ -608,9 +640,12 @@ export class BootstrapManager {
       await commit()
 
       phase = 'install'
-      beginStep('download')
-      beginStep('activate')
+      beginStep('download', offlineRuntime ? `正在准备离线归档 ${offlineRuntime.candidate.assetName}…` : '正在连接官方发行源下载…')
       await commit()
+      const emitLive = (state: BootstrapState): void => {
+        this.#live = state
+        options.progress?.(state)
+      }
       const installed = await this.#runtime.ecosystem.install({
         platform: platform.target,
         ...(offlineRuntime === undefined ? {} : { offlineArchive: offlineRuntime }),
@@ -622,18 +657,40 @@ export class BootstrapManager {
             : `${progress.received}/${total} bytes (${Math.min(100, Math.round((progress.received / total) * 100))}%)`
           patchStep('download', { detail, transfer: { received: progress.received, total } })
           const now = Date.now()
-          if (now - lastPersist >= 500) {
+          if (now - lastPersist >= 300) {
             lastPersist = now
-            this.#live = snapshot()
-            options.progress?.(this.#live)
+            emitLive(snapshot())
+          }
+        },
+        onStage: (stage, detail) => {
+          if (stage === 'extract') {
+            if (steps.find(step => step.id === 'download')?.status === 'running') {
+              finishStep('download', 'ok', steps.find(step => step.id === 'download')?.detail ?? detail ?? null)
+            }
+            beginStep('activate', `正在解压 ${detail ?? 'Runtime 归档'}…`)
+            emitLive(snapshot())
+          } else if (stage === 'bundle') {
+            patchStep('activate', { status: 'running', detail: `正在下载并装配 Std Bundle（${detail ?? ''}）…` })
+            emitLive(snapshot())
+          } else if (stage === 'verify') {
+            patchStep('activate', { status: 'running', detail: `正在校验 ${detail ?? ''} 二进制与标准库摘要…` })
+            emitLive(snapshot())
+          } else if (stage === 'activate') {
+            patchStep('activate', { status: 'running', detail: `正在原子切换至 ${detail ?? ''}…` })
+            emitLive(snapshot())
           }
         },
         smoke: async (context) => {
-          finishStep('download', 'ok', steps.find(step => step.id === 'download')?.detail ?? null)
-          beginStep('smoke-runtime')
+          if (steps.find(step => step.id === 'download')?.status === 'running') {
+            finishStep('download', 'ok', steps.find(step => step.id === 'download')?.detail ?? null)
+          }
+          if (steps.find(step => step.id === 'activate')?.status === 'running') {
+            patchStep('activate', { detail: '校验完成，等待冒烟验证通过后切换…' })
+          }
+          beginStep('smoke-runtime', '正在执行真实 check / call 验证…')
           await commit()
           smoke = await this.#smokeRuntime(context)
-          finishStep('smoke-runtime', 'ok', `check+call=${smoke.value ?? 'n/a'} · ${smoke.analysis_digest ?? ''}`)
+          finishStep('smoke-runtime', 'ok', `验证通过（示例结果 ${smoke.value ?? 'ok'}）`)
         },
       })
       environment = environmentOf(installed.environment)

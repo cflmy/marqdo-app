@@ -102,7 +102,13 @@ export async function readPluginInventory(ctx: Context): Promise<PluginInventory
     })
   }
   const presets = ctx.get('agentPresets')
-  const management = ctx.get('pluginManager') === undefined ? {} : { managementAvailable: true }
+  const manager = ctx.get('pluginManager') as { readonly allowPackageInstall?: boolean } | undefined
+  const management = manager === undefined
+    ? {}
+    : {
+      managementAvailable: true,
+      ...(manager.allowPackageInstall === false ? { packageInstallAvailable: false } : {}),
+    }
   if (presets === undefined) return { entries, ...management }
   const agentPresets: AgentPresetPluginGroup[] = (await presets.compositionInventory()).map(
     composition => ({

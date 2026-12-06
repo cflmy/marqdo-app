@@ -88,6 +88,8 @@ export interface Config {
   detailFetchTimeoutMs?: number
   /** npm file CDNs that offered bundles are read from, in order; a read's `npmFileSources` moves the CDNs it names first. */
   detailNpmFileSources?: NpmFileSource[]
+  /** Whether third-party package inspection, installation, updates, and removal are allowed in this deployment. */
+  allowPackageInstall?: boolean
 }
 
 /** The Fetch route serving images beside bundle detail documents. */
@@ -340,6 +342,7 @@ export class PluginManager extends TypertRemoteService {
     detailImageMaxBytes: z.natural().min(1).default(5 * 1024 * 1024),
     detailFetchTimeoutMs: z.natural().min(1).max(MAX_TIMER_DELAY_MS).default(15000),
     detailNpmFileSources: z.array(z.union(NPM_FILE_SOURCES)).min(1).default([...NPM_FILE_SOURCES]),
+    allowPackageInstall: z.boolean().default(true),
   })
   /** Management bundles remain protected if their files become unreadable. */
   private readonly managementBundles = new Set<string>()
@@ -366,6 +369,8 @@ export class PluginManager extends TypertRemoteService {
   /** Installations by request id, from their call until it settles. */
   private readonly installs = new Map<PluginInstallRequestId, InstallControl>()
   private readonly detail: BundleDetailOptions
+  /** Whether package installation, updates, and removal are enabled by host policy. */
+  readonly allowPackageInstall: boolean
 
   constructor(ctx: Context, config: Config) {
     super(ctx, 'pluginManager')
@@ -391,6 +396,7 @@ export class PluginManager extends TypertRemoteService {
       profile: this.profile, maxDocumentBytes: required.detailMaxBytes, maxImageBytes: required.detailImageMaxBytes,
       npmFileSources: required.detailNpmFileSources, timeoutMs: required.detailFetchTimeoutMs, lifetime: this.abort.signal,
     }
+    this.allowPackageInstall = required.allowPackageInstall
     ctx.effect(() => async () => {
       this.abort.abort()
       await Promise.allSettled([...this.packageOperations])
@@ -543,15 +549,18 @@ export class PluginManager extends TypertRemoteService {
         try { assertBundlePlatform(offered.platforms, process.platform) }
         catch (error) { platformError = managementError(error) }
         const error = platformError ?? targetError ?? (enabled ? { code: 'not-bundle' as const } : undefined)
-        bundles.push({ name, official, availability: 'missing', ...catalogMeta, ...target, enabled, installed, optional,
+        const installBlocked = !this.allowPackageInstall
+        bundles.push({ name, official, availability: 'missing', ...catalogMeta,
+          ...(installBlocked ? {} : target), enabled, installed, optional,
           ...platformError?.code === 'unsupported-platform' ? { listedByDefault: false } : {},
-          removable: enabled, rows: [], overrides: [],
+          removable: enabled && !installBlocked, rows: [], overrides: [],
+          ...(installBlocked ? { readOnlyReason: 'management-required' as const } : {}),
           ...error === undefined ? {} : { error } })
         continue
       }
       // Installation-owned copies remain protected even if a profile also declares their names.
       const owned = installed && !shipped
-      const removable = owned || (enabled && !installed && !shipped)
+      const removable = this.allowPackageInstall && (owned || (enabled && !installed && !shipped))
       const sourceOf = (packageName?: string): { source?: string } =>
         owned ? { source: dependencySpec(name, recorded[name] as string, this.profile.dir, packageName) } : {}
       const readOnlyReason = this.protectsManager(name) ? 'management-required' as const : undefined
@@ -626,6 +635,9 @@ export class PluginManager extends TypertRemoteService {
    */
   @Remote
   async inspect(spec: string, options?: InspectOptions, signal?: AbortSignal): Promise<PluginSpecInspection> {
+    if (!this.allowPackageInstall) {
+      return refused('invalid-spec', 'Package installation is disabled in this deployment')
+    }
     let parsed
     try {
       parsed = parseInstallSpec(spec)
@@ -744,6 +756,15 @@ export class PluginManager extends TypertRemoteService {
    */
   @Remote
   async updateBundle(name: string, version: string, options?: UpdateBundleOptions): Promise<PluginUpdateResult> {
+    if (!this.allowPackageInstall) {
+      return {
+        from: '', to: version, step: 'check',
+        result: {
+          changed: false, application: 'failed', stage: 'install', target: name,
+          error: { code: 'management-required', diagnostic: 'Package installation is disabled in this deployment' },
+        },
+      }
+    }
     const requestId = options?.requestId
     const announce = (step: PluginUpdateStep): void => {
       if (requestId !== undefined) this.ownerContext.emit('plugin-manager/update-state', { requestId, step })
@@ -975,6 +996,12 @@ export class PluginManager extends TypertRemoteService {
    */
   @Remote
   installBundle(spec: string, options?: InstallBundleOptions): Promise<ChangeResult> {
+    if (!this.allowPackageInstall) {
+      return Promise.resolve({
+        changed: false, application: 'failed', stage: 'install', target: spec,
+        error: { code: 'management-required', diagnostic: 'Package installation is disabled in this deployment' },
+      })
+    }
     const requestId = options?.requestId
     const control: InstallControl = { abort: new AbortController(), phase: 'installing', result: Promise.resolve(null) }
     const stopped = (): boolean => control.abort.signal.aborted || this.abort.signal.aborted
@@ -1154,6 +1181,12 @@ export class PluginManager extends TypertRemoteService {
    */
   @Remote
   removeBundle(name: string): Promise<ChangeResult> {
+    if (!this.allowPackageInstall) {
+      return Promise.resolve({
+        changed: false, application: 'failed', stage: 'remove', target: name,
+        error: { code: 'not-removable', diagnostic: 'Package removal is disabled in this deployment' },
+      })
+    }
     return this.change(async (result) => {
       const installed = await this.configure(async () => {
         const bundle = (await this.listBundles()).find(item => item.name === name)

@@ -33,11 +33,87 @@ export function isLoopbackAuthority(value: string): boolean {
   const parsed = parseAuthority(value)
   if (!parsed) return false
   if (parsed.host === 'localhost') return true
-  if (parsed.host === '::1') return true
-  if (parsed.host === '0.0.0.0' || parsed.host === '::') return false
-  const match = /^127\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(parsed.host)
+  return isLoopbackIp(parsed.host)
+}
+
+/** Whether a concrete IP literal (IPv4, IPv6, or IPv4-mapped IPv6) is loopback. */
+export function isLoopbackIp(raw: string): boolean {
+  const trimmed = raw.trim().toLowerCase()
+  if (trimmed === '') return false
+  const bare = trimmed.startsWith('[') && trimmed.endsWith(']') ? trimmed.slice(1, -1) : trimmed
+  const zoneAt = bare.indexOf('%')
+  const address = zoneAt === -1 ? bare : bare.slice(0, zoneAt)
+  if (address === '::1' || address === '0:0:0:0:0:0:0:1') return true
+  if (address === '0.0.0.0' || address === '::') return false
+  const mapped = address.startsWith('::ffff:') ? address.slice('::ffff:'.length) : address
+  const match = /^127\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(mapped)
   if (!match) return false
   return match.slice(1).every(part => Number(part) <= 255)
+}
+
+/** Minimal request facts passed by `connection.authentication` providers. */
+export interface LoopbackAuthRequest {
+  readonly headers: Headers | Readonly<Record<string, string | string[] | undefined>>
+  readonly socket?: { readonly remoteAddress?: string | undefined } | undefined
+}
+
+/** Proxy forwarding headers that disqualify direct loopback admission. */
+const PROXY_FORWARD_HEADERS = ['forwarded', 'x-forwarded-for', 'x-forwarded-host', 'x-real-ip'] as const
+
+/** Read one case-insensitive header value from Fetch or Node HTTP headers. */
+function readHeader(
+  headers: LoopbackAuthRequest['headers'],
+  name: string,
+): string | undefined {
+  if (headers instanceof Headers) return headers.get(name) ?? undefined
+  const direct = headers[name] ?? headers[name.toLowerCase()]
+  if (typeof direct === 'string') return direct
+  if (Array.isArray(direct)) return direct.join(', ')
+  return undefined
+}
+
+/**
+ * Whether a request is a direct, same-origin local loopback request eligible to
+ * enter the local single-user shell without a remote-pairing token prompt.
+ *
+ * Refuses non-loopback listener bindings, non-loopback `Host` headers, any
+ * reverse-proxy forwarding header, non-loopback socket peers, `cross-site`
+ * requests, mismatched `Origin` headers, and explicit opt-out via
+ * `MQDH_REQUIRE_LOOPBACK_TOKEN=1`.
+ */
+export function isDirectLoopbackRequest(
+  request: LoopbackAuthRequest,
+  bindHost: string | undefined,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): boolean {
+  if (env.MQDH_REQUIRE_LOOPBACK_TOKEN?.trim() === '1') return false
+  if (bindHost === undefined) return false
+  const bindTrimmed = bindHost.trim().toLowerCase()
+  if (bindTrimmed !== 'localhost' && !isLoopbackIp(bindTrimmed)) return false
+  for (const name of PROXY_FORWARD_HEADERS) {
+    const value = readHeader(request.headers, name)
+    if (value !== undefined && value.trim() !== '') return false
+  }
+  const remoteAddress = request.socket?.remoteAddress
+  if (remoteAddress !== undefined && !isLoopbackIp(remoteAddress)) return false
+  const host = readHeader(request.headers, 'host')
+  if (host === undefined || !isLoopbackAuthority(host)) return false
+  if (readHeader(request.headers, 'sec-fetch-site') === 'cross-site') return false
+  const origin = readHeader(request.headers, 'origin')
+  if (origin !== undefined) {
+    if (origin === 'null') return false
+    let originUrl: URL
+    let hostUrl: URL
+    try {
+      originUrl = new URL(origin)
+      if (originUrl.protocol !== 'http:' && originUrl.protocol !== 'https:') return false
+      hostUrl = new URL(`${originUrl.protocol}//${host}`)
+    } catch {
+      return false
+    }
+    if (originUrl.host !== hostUrl.host || !isLoopbackAuthority(originUrl.host)) return false
+  }
+  return true
 }
 
 /**

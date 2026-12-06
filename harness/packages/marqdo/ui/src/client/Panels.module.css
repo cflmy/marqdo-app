@@ -10,6 +10,12 @@
   --dsw-alias-interactive-bg-hover: light-dark(#dce4d6, #414b3a);
 }
 
+.launcherLabel {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .workbench {
   flex: 1;
   min-block-size: 0;
@@ -19,44 +25,6 @@
   background: var(--dsw-alias-bg-base);
 }
 
-.inventory {
-  flex: 1;
-  min-block-size: 0;
-  overflow: auto;
-  padding: 24px;
-}
-
 :global([data-platform='darwin']) .workbench {
   margin-block-start: var(--dsh-frame-top-clearance);
-}
-
-:global([data-platform='darwin']) .inventory {
-  padding-block-start: calc(var(--dsh-frame-top-clearance) + 24px);
-}
-
-.inventory h1 {
-  margin-block: 0 16px;
-  font-size: 20px;
-  font-weight: 500;
-}
-
-.inventory ul {
-  padding: 0;
-  margin: 0;
-  list-style: none;
-}
-
-.inventory li {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  justify-content: space-between;
-  column-gap: 16px;
-  padding-block: 8px;
-  border-block-end: 1px solid var(--dsw-alias-border-l3);
-  overflow-wrap: anywhere;
-}
-
-.inventory li span {
-  color: var(--dsw-alias-label-secondary);
 }

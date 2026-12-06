@@ -4,7 +4,7 @@
  */
 
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -17,7 +17,7 @@ import { MdhRuntime } from '../src/runtime.ts'
 import { EgressClient } from '../src/network/client.ts'
 import { downloadAsset, ReleaseError } from '../src/ecosystem/sources.ts'
 import type { ReleaseCandidate } from '../src/ecosystem/sources.ts'
-import { isLoopbackAuthority, isTrustedAuthority } from '../src/web/trust.ts'
+import { isDirectLoopbackRequest, isLoopbackAuthority, isLoopbackIp, isTrustedAuthority } from '../src/web/trust.ts'
 import { APP_HTML, APP_JS, APP_CSS, BRAND_IMAGES } from '../src/web/assets.ts'
 
 test('an empty ecosystem reports no runtime and no tool', async () => {
@@ -63,6 +63,76 @@ test('same-origin trust accepts loopback and explicit authorities only', () => {
   assert.equal(isTrustedAuthority('evil.example', ['10.1.2.3']), false)
 })
 
+test('direct loopback auth admits only direct same-origin loopback requests and refuses remote/proxied traffic', () => {
+  // Positive cases: direct loopback browser navigation & same-origin WebSocket/API calls.
+  assert.equal(isLoopbackIp('127.0.0.1'), true)
+  assert.equal(isLoopbackIp('::1'), true)
+  assert.equal(isLoopbackIp('::ffff:127.0.0.1'), true)
+  assert.equal(isLoopbackIp('192.168.1.10'), false)
+  assert.equal(isLoopbackIp('0.0.0.0'), false)
+
+  assert.equal(isDirectLoopbackRequest({
+    headers: { host: '127.0.0.1:3090' },
+    socket: { remoteAddress: '127.0.0.1' },
+  }, '127.0.0.1', {}), true)
+
+  assert.equal(isDirectLoopbackRequest({
+    headers: new Headers({
+      host: 'localhost:3090',
+      origin: 'http://localhost:3090',
+      'sec-fetch-site': 'same-origin',
+    }),
+    socket: { remoteAddress: '::ffff:127.0.0.1' },
+  }, '127.0.0.1', {}), true)
+
+  assert.equal(isDirectLoopbackRequest({
+    headers: { host: '[::1]:3090' },
+  }, '::1', {}), true)
+
+  // Negative cases: non-loopback listener, non-loopback Host, reverse proxies, cross-site, mismatched Origin, opt-out.
+  assert.equal(isDirectLoopbackRequest({
+    headers: { host: '127.0.0.1:3090' },
+    socket: { remoteAddress: '127.0.0.1' },
+  }, '192.168.1.50', {}), false)
+
+  assert.equal(isDirectLoopbackRequest({
+    headers: { host: 'app.example.com' },
+    socket: { remoteAddress: '127.0.0.1' },
+  }, '127.0.0.1', {}), false)
+
+  for (const proxyHeader of ['forwarded', 'x-forwarded-for', 'x-forwarded-host', 'x-real-ip']) {
+    assert.equal(isDirectLoopbackRequest({
+      headers: { host: '127.0.0.1:3090', [proxyHeader]: '203.0.113.5' },
+      socket: { remoteAddress: '127.0.0.1' },
+    }, '127.0.0.1', {}), false, `expected ${proxyHeader} to block loopback auto-auth`)
+  }
+
+  assert.equal(isDirectLoopbackRequest({
+    headers: { host: '127.0.0.1:3090' },
+    socket: { remoteAddress: '192.168.1.25' },
+  }, '127.0.0.1', {}), false)
+
+  assert.equal(isDirectLoopbackRequest({
+    headers: { host: '127.0.0.1:3090', 'sec-fetch-site': 'cross-site' },
+    socket: { remoteAddress: '127.0.0.1' },
+  }, '127.0.0.1', {}), false)
+
+  assert.equal(isDirectLoopbackRequest({
+    headers: { host: '127.0.0.1:3090', origin: 'http://evil.example' },
+    socket: { remoteAddress: '127.0.0.1' },
+  }, '127.0.0.1', {}), false)
+
+  assert.equal(isDirectLoopbackRequest({
+    headers: { host: '127.0.0.1:3090', origin: 'null' },
+    socket: { remoteAddress: '127.0.0.1' },
+  }, '127.0.0.1', {}), false)
+
+  assert.equal(isDirectLoopbackRequest({
+    headers: { host: '127.0.0.1:3090' },
+    socket: { remoteAddress: '127.0.0.1' },
+  }, '127.0.0.1', { MQDH_REQUIRE_LOOPBACK_TOKEN: '1' }), false)
+})
+
 test('the workbench loads no external asset and no inline script', () => {
   assert.doesNotMatch(APP_HTML, /https?:\/\//)
   assert.doesNotMatch(APP_HTML, /<script(?![^>]*src=)/)
@@ -85,6 +155,37 @@ test('the workbench loads no external asset and no inline script', () => {
   assert.match(APP_JS, /textContent/)
   // Knowledge text must never be interpolated as HTML.
   assert.doesNotMatch(APP_JS, /innerHTML\s*=/)
+  // Redesigned workbench tabs, environment/maintenance subviews and accessible long-task progress bar.
+  assert.match(APP_HTML, /data-tab="overview"/)
+  assert.match(APP_HTML, /data-tab="capabilities"/)
+  assert.match(APP_HTML, /data-tab="knowledge"/)
+  assert.match(APP_HTML, /data-tab="work"/)
+  assert.match(APP_HTML, /id="view-environment"/)
+  assert.match(APP_HTML, /id="view-maintenance"/)
+  assert.match(APP_HTML, /id="env-setup-inline"/)
+  assert.doesNotMatch(APP_HTML, /id="overview-alert"/)
+  assert.match(APP_HTML, /role="progressbar"/)
+  assert.match(APP_JS, /function startAutoSetup/)
+  assert.match(APP_JS, /prevStatus === 'running' && state\.status !== 'running'/)
+})
+
+test('brand icons across assets and desktop shell are unified from the same official logos', async () => {
+  const repoRoot = join(import.meta.dirname, '../../../..')
+  const [assetLight, assetDark, assetIco, tauriIco, tauriUiLight, tauriUiDark] = await Promise.all([
+    readFile(join(repoRoot, 'packages/marqdo/harness/assets/marqdo-logo-black.png')),
+    readFile(join(repoRoot, 'packages/marqdo/harness/assets/marqdo-logo-white.png')),
+    readFile(join(repoRoot, 'packages/marqdo/harness/assets/marqdo.ico')),
+    readFile(join(repoRoot, 'src-tauri/icons/icon.ico')),
+    readFile(join(repoRoot, 'src-tauri/ui/marqdo-logo-black.png')),
+    readFile(join(repoRoot, 'src-tauri/ui/marqdo-logo-white.png')),
+  ])
+  assert.deepEqual(tauriUiLight, assetLight)
+  assert.deepEqual(tauriUiDark, assetDark)
+  assert.deepEqual(tauriIco, assetIco)
+  // Standard Windows multi-size ICO header (reserved=0, type=1, count>=7).
+  assert.equal(tauriIco.readUInt16LE(0), 0)
+  assert.equal(tauriIco.readUInt16LE(2), 1)
+  assert.ok(tauriIco.readUInt16LE(4) >= 7)
 })
 
 /** Seed one minimal installed environment directory for pinning/cleanup tests. */

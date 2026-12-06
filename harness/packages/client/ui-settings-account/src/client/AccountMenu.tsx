@@ -3,7 +3,7 @@ import { useEffect, useRef, useState } from 'react'
 import {
   Toast, Menu, IconEllipsisOutlineMedium, IconPaperPlaneOutlineRegular, IconSettingsOutlineRegular, IconUserOutlineRegular,
 } from '@deepseek-ai/dsh-client-ui-primitives'
-import type { InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
+import type { InjectFace, PropsLocale, PropsRenderSlots, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import type { AccountSectionInjected } from './AccountSection.tsx'
 import { SignOutDialog } from './SignOutDialog.tsx'
 import { SignInDialog } from './SignInDialog.tsx'
@@ -13,7 +13,11 @@ import type {} from './account-ui.ts'
 import css from './AccountMenu.module.css'
 
 /** Account launcher composed by the settings shell. */
-export type AccountMenuProps = PropsRuntime<'settings.launcher'> & PropsLocale<'settings.account'> & InjectFace<AccountSectionInjected>
+export type AccountMenuProps =
+  PropsRuntime<'settings.launcher'>
+  & PropsLocale<'settings.account'>
+  & InjectFace<AccountSectionInjected>
+  & Partial<PropsRenderSlots<'settings.launcher.brand'>>
 
 /** The signed-in label stays empty while the profile loads.
  * @param props - sidebar geometry, settings navigation and account operations.
@@ -22,7 +26,7 @@ export type AccountMenuProps = PropsRuntime<'settings.launcher'> & PropsLocale<'
 export function AccountMenu({
   subscribeSessionExpired, subscribeModelSignInRequired, wide, settingsShortcut, openSettings, openOnboarding, settingsOpen,
   useAccount, useTheme, signOut, hasRunningAccountTasks, refreshAccount,
-  contactUs, showLogin, start, cancel, avatarFailed, t,
+  contactUs, showLogin, start, cancel, avatarFailed, renderSlot, t,
 }: AccountMenuProps) {
   // The launcher outlives the panel, so a false-to-true edge is one Settings entry:
   // re-renders, section switches and tab switches inside one open must not read again.
@@ -59,12 +63,25 @@ export function AccountMenu({
     <Menu open={open} side="top" portal autoFocus className={css.anchor} listClassName={signedIn ? undefined : css.signedOutMenu}
       anchor={<button ref={trigger} type="button" className={css.trigger} data-collapsed={!wide} data-signed-out={!signedIn} aria-label={t('menu')}
         aria-haspopup="menu" aria-expanded={open} onClick={() => { setOpen(value => !value) }}>
-        {signedIn
-          ? <span className={css.avatar} data-avatar-status={account.avatar?.status}>
-            <AccountAvatar avatar={account.avatar} avatarFailed={avatarFailed} />
-          </span>
-          : <IconEllipsisOutlineMedium size={14} />}
-        {wide && <span className={css.label}>{signedIn ? label : t('more')}</span>}
+        {renderSlot
+          ? renderSlot('settings.launcher.brand', { wide, signedIn }, {
+            fallback: <>
+              {signedIn
+                ? <span className={css.avatar} data-avatar-status={account.avatar?.status}>
+                  <AccountAvatar avatar={account.avatar} avatarFailed={avatarFailed} />
+                </span>
+                : <IconEllipsisOutlineMedium size={14} />}
+              {wide && <span className={css.label}>{signedIn ? label : t('more')}</span>}
+            </>,
+          })
+          : <>
+            {signedIn
+              ? <span className={css.avatar} data-avatar-status={account.avatar?.status}>
+                <AccountAvatar avatar={account.avatar} avatarFailed={avatarFailed} />
+              </span>
+              : <IconEllipsisOutlineMedium size={14} />}
+            {wide && <span className={css.label}>{signedIn ? label : t('more')}</span>}
+          </>}
       </button>}
       items={[
         { id: 'settings', label: t('settings'), icon: <IconSettingsOutlineRegular size={14} />,

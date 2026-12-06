@@ -1756,7 +1756,7 @@ export function PluginManagerPage(props: PluginManagerPageProps): ReactNode {
                     </Button>
                   </Tooltip>
                   {state.install.requestId === undefined
-                    ? <AddPluginMenu t={t} disabled={!loaded} openInstall={props.openInstall} renderSlot={renderSlot} />
+                    ? <AddPluginMenu t={t} disabled={!loaded || state.packageInstallAvailable === false} openInstall={props.openInstall} renderSlot={renderSlot} />
                     : (
                       <Tooltip label={t('installViewTask')} side="bottom" delayMs={500} focusDelayMs={500} portal disabled={!loaded}>
                         <Button variant="primary" size="sm" className={css.addButton} icon={<IconPlusOutlineRegular size={13} />}

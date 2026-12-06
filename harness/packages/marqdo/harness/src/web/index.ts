@@ -14,6 +14,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import { isAbsolute, join, relative } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type { MdhRuntime } from '../runtime.ts'
+import { defaultBootstrapChannel } from '../bootstrap/manager.ts'
 import { NETWORK_PURPOSES } from '../network/policy.ts'
 import type { DiagnosticArea } from '../diagnostics/contract.ts'
 import { discoverRelease } from '../ecosystem/sources.ts'
@@ -23,7 +24,8 @@ import { ReaderError } from '../reader/errors.ts'
 import { ScopeError } from '../execution/scope.ts'
 import { runProcess } from '../core/process.ts'
 import { APP_CSS, APP_HTML, BRAND_IMAGES, APP_JS } from './assets.ts'
-import { isLoopbackAuthority, isTrustedAuthority } from './trust.ts'
+import { isDirectLoopbackRequest, isLoopbackAuthority, isTrustedAuthority } from './trust.ts'
+import type { LoopbackAuthRequest } from './trust.ts'
 
 /** Stable Cordis plugin name. */
 export const name = 'mqdh-web'
@@ -720,7 +722,11 @@ async function handleApi(
     return
   }
   if (path === '/bootstrap' && method === 'GET') {
-    json(res, 200, { state: await runtime.bootstrap.state() })
+    json(res, 200, {
+      state: await runtime.bootstrap.state(),
+      default_channel: defaultBootstrapChannel(),
+      offline: runtime.network.config.offline,
+    })
     return
   }
   if (path === '/bootstrap' && method === 'POST') {
@@ -907,9 +913,41 @@ async function handleApi(
   throw new HttpError(404, 'unknown endpoint')
 }
 
+/**
+ * Register a direct-loopback owner credential provider so local single-user
+ * visits to `127.0.0.1` enter the main shell pane directly instead of stopping
+ * at the remote-pairing screen. Non-loopback bindings, proxied requests,
+ * cross-site requests and `MQDH_REQUIRE_LOOPBACK_TOKEN=1` continue requiring
+ * Token/Remote authentication.
+ */
+function registerLoopbackAuth(ctx: Context): void {
+  ctx.inject(['connection', 'connection.authentication'], (authCtx) => {
+    const connection = authCtx.get('connection') as {
+      createPeer(options: { readonly principal: { readonly kind: 'owner' } }): unknown
+    } | undefined
+    const authentication = authCtx.get('connection.authentication') as {
+      register(provider: {
+        authenticate(request: LoopbackAuthRequest): unknown
+      }): () => Promise<void>
+    } | undefined
+    if (!connection || !authentication) return
+    const peer = connection.createPeer({ principal: { kind: 'owner' } })
+    authentication.register({
+      authenticate(request) {
+        const webServer = authCtx.get('webServer') as { readonly host?: string } | undefined
+        return isDirectLoopbackRequest(request, webServer?.host) ? peer : undefined
+      },
+    })
+  })
+}
+
 /** Register the workbench and its API over the DSH web server. */
 export function apply(ctx: Context, config: { trustedHosts?: readonly string[] | undefined; bindHost?: string | undefined } = {}): void {
   const runtime = ctx.get('mqdhRuntime') as MdhRuntime | undefined
   if (!runtime) throw new Error('mqdh-web requires mqdhRuntime')
   registerRoutes(ctx, runtime, { trustedHosts: config.trustedHosts ?? [], bindHost: config.bindHost })
+  registerLoopbackAuth(ctx)
+  // Automatically prepare the verified Marqdo Runtime on first launch unless
+  // explicitly disabled (`MQDH_AUTO_BOOTSTRAP=0`) or running offline without an archive.
+  void runtime.bootstrap.maybeAutoStart().catch(() => undefined)
 }

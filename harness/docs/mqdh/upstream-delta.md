@@ -11,6 +11,8 @@
 | `packages/client/ui-sidebar/src/client/SidebarRoot.tsx` | 为导航行提供 `data-panel-entry` | MQDH 按稳定 ID 设置 Marqdo 选中态，侧栏继续负责交互和布局 | 复用原有组件及选中态 token | Chromium 整页核对浅深色与键盘导航 | 无 | 上游提供导航行样式入口时 |
 | `packages/client/ui-settings-models/src/{types,index,client/index}.ts` | 新增默认开启的 `welcomeNotice` 配置项 | MQDH 桌面首次启动跳过上游 DSH Preview Notice，直接进入 DeepSeek 账号 / API Key 引导，不改动 DSH 默认行为 | 通过 bundle patch 的 `ui-settings-models.config.welcomeNotice: false` 注入 | `packages/client/ui-settings-models/tests/apply.client.spec.ts`、`packages/marqdo/harness/tests/bundle.test.ts` | 无 | 上游为 Preview Notice 提供内置配置开关时 |
 | `packages/client/ui-settings-account/src/client/browser-login.ts` | 当预开 `about:blank` 窗口被 WebView 拦截时，收到 `authorizeUrl` 后以 `window.open(destination, '_blank', 'noopener,noreferrer')` 触发外链交接 | 让 Tauri 桌面壳的 `on_new_window` 能把 DeepSeek 官方授权页直接交给系统浏览器，同时保留复制链接回退 | 仍走浏览器标准 `window.open`，不引入自定义 IPC | `packages/client/ui-settings-account/tests/browser-login.client.spec.ts` | 无 | 上游在 `BrowserLogin` 内置桌面外链交接或允许直接打开 `authorizeUrl` 时 |
+| `packages/client/ui-settings-account/src/client/{account-ui.ts,index.ts,AccountMenu.tsx}` | 为左下角 `settings.launcher` 入口增加可选单槽 `settings.launcher.brand`，未注册时完全保持原版头像/更多回退 | 让 MQDH 侧栏左下角统一展示官网 Marqdo 品牌与「账号与设置」，同时继续打开原有账号/设置面板并将真实头像保留在账号界面 | 通过既有 Slot 机制注入，不改动默认 DSH 呈现 | `packages/client/ui-settings-account/tests/account.client.spec.tsx` | 无 | 上游为侧栏账号入口提供品牌槽时 |
+| `packages/boot/plugin-manager/src/index.ts`、`packages/host/plugin-inventory/src/{types,index}.ts`、`packages/client/ui-plugin-manager/src/client/{manager-store.ts,PluginManagerPage.tsx}` | 新增默认开启的 `allowPackageInstall` 服务端配置及只读能力边界投影 `packageInstallAvailable` | 恢复原版 DSH 插件页（浏览、搜索、详情与设计 token），同时沿用 MQDH 服务端禁止任意第三方包安装/移除的安全边界并如实呈现按钮可用状态 | 通过 bundle patch 的 `plugin-manager.config.allowPackageInstall: false` 注入，不改变默认 DSH 行为 | `packages/marqdo/harness/tests/bundle.test.ts`、`packages/boot/plugin-manager` 与 `ui-plugin-manager` 测试 | 无 | 上游为 `plugin-manager` 提供部署级只读/禁止包安装策略时 |
 
 ## 未修改但依赖的上游 seam
 
@@ -18,6 +20,6 @@
 - `ctx.approval.request`：文稿执行与生态变更的一次性授权。
 - `ctx.systemPrompt.section`：产品提示词段落。
 - `ctx.webServer.register`：`/mqdh` 工作台与 JSON API。
-- `sidebar.brand.mark`、`sidebar.brand.name`、`conversation.hero.brand.mark`、`sidebar.panellist` 和 `main` 槽：产品品牌、只读插件列表及 Marqdo 生态工作台。
+- `sidebar.brand.mark`、`sidebar.brand.name`、`conversation.hero.brand.mark`、`settings.launcher.brand`、`sidebar.panellist` 和 `main` 槽：产品品牌与 Marqdo 工作台；「插件」页直接复用原版 `ui-plugin-manager`。
 - `ctx.provide('mqdhRuntime')`：host 与 web 半部共享运行时。
 - profile/bundle 的 `dsh.bundle.patch`：唯一产品组合入口。

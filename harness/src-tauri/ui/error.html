@@ -4,11 +4,15 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>MQDH 启动失败</title>
+<link rel="icon" href="marqdo-logo-black.png" type="image/png">
+<link rel="icon" href="marqdo-logo-white.png" type="image/png" media="(prefers-color-scheme: dark)">
 <style>
   :root { color-scheme: light dark; }
   html, body { height: 100%; margin: 0; }
   body { display: grid; place-items: center; font: 14px/1.7 system-ui, sans-serif; background: Canvas; color: CanvasText; }
   main { max-width: 36rem; padding: 2rem; }
+  .brand { display: block; width: 32px; height: 32px; margin-bottom: 12px; object-fit: contain; }
+  @media (prefers-color-scheme: dark) { .brand { content: url('marqdo-logo-white.png'); } }
   h1 { font-size: 1.15rem; margin: 0 0 .75rem; }
   p, li { opacity: .8; }
   code { font-size: .85em; }
@@ -16,6 +20,7 @@
 </head>
 <body>
 <main>
+  <img class="brand" src="marqdo-logo-black.png" width="32" height="32" alt="">
   <h1>MQDH 未能启动本地工作台</h1>
   <p>可能是本地服务启动超时或后端异常退出。应用只使用本机 loopback 服务，不会连接外部页面。</p>
   <ul>

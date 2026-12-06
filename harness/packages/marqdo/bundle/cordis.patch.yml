@@ -13,9 +13,12 @@
 - id: preset-ptc
   disabled: true
 
-# Server-side refusal of arbitrary plugin/profile installation. Hiding the UI
-# is not enough; the plugin-manager service itself is absent.
+# Keep the original DSH Plugins page while enforcing server-side refusal of
+# arbitrary third-party package installation/removal and model plugin tools.
 - id: plugin-manager
+  config:
+    allowPackageInstall: false
+- id: tool-plugin-manager
   disabled: true
 - id: creation-recommendations
   disabled: true
@@ -33,9 +36,11 @@
 - id: ui-message-feedback
   disabled: true
 
-# Product UI surfaces that imply unsupported installation/session upload.
+# Restore the upstream DSH Plugins UI without probing public npm registries.
 - id: ui-plugin-manager
-  disabled: true
+  config:
+    registryProbeEnabled: false
+# Product UI surfaces that imply unsupported branding/preset/session upload.
 - id: ui-brand-official
   disabled: true
 - id: ui-agent-preset

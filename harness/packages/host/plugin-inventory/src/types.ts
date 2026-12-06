@@ -68,6 +68,8 @@ export interface AgentPresetPluginGroup {
 export interface PluginInventorySnapshot {
   /** Whether this Host exposes persistent current-profile management. */
   readonly managementAvailable?: boolean
+  /** False when the Host allows reading and switching shipped bundles but disables package installation/removal. */
+  readonly packageInstallAvailable?: boolean
   readonly entries: readonly PluginInventoryEntry[]
   /**
    * Per-preset compositions, present only when an agent-preset roster is

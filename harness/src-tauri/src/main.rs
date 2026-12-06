@@ -30,7 +30,7 @@ use tauri::webview::{NewWindowResponse, PageLoadEvent};
 use tauri::{Manager, RunEvent, Url, WebviewUrl, WebviewWindowBuilder};
 
 mod runtime;
-use runtime::{ensure_runtime, RuntimeDependency, StartupStatus};
+use runtime::{ensure_runtime, RuntimeDependency, StartupProgress};
 
 /// Product version embedded from the package manifest at compile time.
 const VERSION: &str = env!("MQDH_PRODUCT_VERSION");
@@ -307,12 +307,16 @@ fn resolve_runtime(
     home: &Path,
     app: Option<&tauri::AppHandle>,
     executable: &Path,
-    on_status: &dyn Fn(StartupStatus),
+    on_status: &dyn Fn(StartupProgress),
 ) -> Result<(PathBuf, PathBuf), String> {
     if let Some(value) = std::env::var_os("MQDH_TAURI_TREE") {
         let tree = PathBuf::from(value);
         let node = if cfg!(windows) { tree.join("runtime").join("node.exe") } else { tree.join("runtime").join("node") };
         if tree.join("scripts").join("mqdh.mjs").is_file() && node.is_file() {
+            on_status(StartupProgress::done("download", "下载运行依赖"));
+            on_status(StartupProgress::done("verify", "校验安装文件"));
+            on_status(StartupProgress::done("extract", "解压运行环境"));
+            on_status(StartupProgress::running("launch", "正在启动并打开工作台…"));
             return Ok((tree, node));
         }
     }
@@ -397,26 +401,20 @@ fn backend_command(node: &Path, tree: &Path, home: &Path) -> Command {
     command
 }
 
-/// Update the static startup splash with the current bootstrap stage.
-fn show_status(window: &tauri::WebviewWindow, status: StartupStatus) {
-    let script = match status {
-        StartupStatus::Stage(message) => {
-            let message = serde_json::json!(message);
-            format!("window.mqdhStage({message});")
-        }
-        StartupStatus::Download { label, received, total } => {
-            let label = serde_json::json!(label);
-            let total = serde_json::json!(total);
-            format!("window.mqdhDownload({label}, {received}, {total});")
-        }
-    };
-    let _ = window.eval(&script);
+/// Update the static startup splash with the current bootstrap stage and progress.
+fn show_status(window: &tauri::WebviewWindow, status: StartupProgress) {
+    if let Ok(payload) = serde_json::to_string(&status) {
+        let _ = window.eval(&format!("window.mqdhProgress({payload});"));
+    }
 }
 
 /// Render a static startup error inside the window without a second page build.
-fn show_error(window: &tauri::WebviewWindow, detail: &str) {
-    let detail = serde_json::json!(redact(detail));
-    let _ = window.eval(&format!("window.mqdhStartupError({detail});"));
+fn show_error(window: &tauri::WebviewWindow, home: &Path, detail: &str) {
+    let payload = serde_json::json!({
+        "detail": redact(detail),
+        "logPath": home.join("logs").join("mqdh-desktop.log").display().to_string(),
+    });
+    let _ = window.eval(&format!("window.mqdhStartupError({payload});"));
 }
 
 /// Test-only smoke: start the real bundled backend through the packaged tree
@@ -432,8 +430,8 @@ fn run_smoke() -> ! {
     };
     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("mqdh-desktop"));
     let (tree, node) = match resolve_runtime(&home, None, &exe, &|status| {
-        if let StartupStatus::Stage(message) = status {
-            eprintln!("mqdh-desktop-smoke: {message}");
+        if status.current.is_none() {
+            eprintln!("mqdh-desktop-smoke: [{}] {}", status.phase, status.label);
         }
     }) {
         Ok(value) => value,
@@ -515,6 +513,7 @@ fn start_workbench(app: &tauri::AppHandle, window: &tauri::WebviewWindow, state:
     let (tree, node) = resolve_runtime(&home, Some(app), &executable, &|status| {
         show_status(window, status);
     })?;
+    show_status(window, StartupProgress::running("launch", "正在启动本地服务并等待工作台就绪…"));
     let (stdout, stderr) = {
         let mut slot = state.child.lock().map_err(|error| error.to_string())?;
         if state.stopping.load(Ordering::SeqCst) {
@@ -552,6 +551,7 @@ fn start_workbench(app: &tauri::AppHandle, window: &tauri::WebviewWindow, state:
     })?;
     let port = url.port().ok_or("本地服务没有提供就绪端口")?;
     state.port.store(port, Ordering::SeqCst);
+    show_status(window, StartupProgress::done("launch", "启动并打开工作台"));
     log_line(&state.home, &format!("ready: origin=http://{LOOPBACK}:{port}"));
     let mut base = url.clone();
     base.set_query(None);
@@ -653,7 +653,7 @@ fn main() {
                             }
                             log_line(&state.home, &format!("startup: {error}"));
                             state.starting.store(false, Ordering::SeqCst);
-                            show_error(&window, &error);
+                            show_error(&window, &state.home, &error);
                         }
                     });
                 })

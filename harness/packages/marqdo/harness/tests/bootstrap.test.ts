@@ -12,10 +12,69 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 
+import { defaultBootstrapChannel, emptyBootstrapState } from '../src/bootstrap/manager.ts'
+import { writeJsonAtomic } from '../src/core/fsx.ts'
 import { MdhRuntime } from '../src/runtime.ts'
 import { detectPlatform } from '../src/platform/detect.ts'
 
 const enabled = process.env.MQDH_TEST_INSTALL === '1'
+
+test('defaultBootstrapChannel matches prerelease builds and respects MQDH_BOOTSTRAP_CHANNEL', () => {
+  const previous = process.env.MQDH_BOOTSTRAP_CHANNEL
+  try {
+    delete process.env.MQDH_BOOTSTRAP_CHANNEL
+    assert.equal(defaultBootstrapChannel('3.1.0-beta.2'), 'beta')
+    assert.equal(defaultBootstrapChannel('3.1.0'), 'stable')
+    process.env.MQDH_BOOTSTRAP_CHANNEL = 'stable'
+    assert.equal(defaultBootstrapChannel('3.1.0-beta.2'), 'stable')
+    process.env.MQDH_BOOTSTRAP_CHANNEL = 'beta'
+    assert.equal(defaultBootstrapChannel('3.1.0'), 'beta')
+  } finally {
+    if (previous === undefined) delete process.env.MQDH_BOOTSTRAP_CHANNEL
+    else process.env.MQDH_BOOTSTRAP_CHANNEL = previous
+  }
+})
+
+test('maybeAutoStart respects disable flag, offline mode, and failed-state anti-loop guard', async () => {
+  const prevAuto = process.env.MQDH_AUTO_BOOTSTRAP
+  const prevOfflineDir = process.env.MQDH_BOOTSTRAP_OFFLINE
+  const prevOfflineMode = process.env.MQDH_OFFLINE
+  try {
+    delete process.env.MQDH_BOOTSTRAP_OFFLINE
+    delete process.env.MQDH_OFFLINE
+
+    const root = await mkdtemp(join(tmpdir(), 'mqdh-autostart-'))
+    const home = join(root, 'home')
+    const runtime = await MdhRuntime.create({ home, workspace: join(root, 'workspace') })
+
+    // 1. Explicit disable via MQDH_AUTO_BOOTSTRAP=0.
+    process.env.MQDH_AUTO_BOOTSTRAP = '0'
+    assert.equal(await runtime.bootstrap.maybeAutoStart(), false)
+    delete process.env.MQDH_AUTO_BOOTSTRAP
+
+    // 2. Offline mode without MQDH_BOOTSTRAP_OFFLINE never triggers network bootstrap.
+    process.env.MQDH_OFFLINE = '1'
+    const offlineRuntime = await MdhRuntime.create({ home: join(root, 'home-offline'), workspace: join(root, 'workspace') })
+    assert.equal(offlineRuntime.network.config.offline, true)
+    assert.equal(await offlineRuntime.bootstrap.maybeAutoStart(), false)
+    delete process.env.MQDH_OFFLINE
+
+    // 3. Previously failed bootstrap does not loop automatically on restart.
+    await writeJsonAtomic(join(runtime.layout.config, 'bootstrap.json'), {
+      ...emptyBootstrapState(),
+      status: 'failed',
+      phase: 'failed',
+    })
+    assert.equal(await runtime.bootstrap.maybeAutoStart(), false)
+  } finally {
+    if (prevAuto === undefined) delete process.env.MQDH_AUTO_BOOTSTRAP
+    else process.env.MQDH_AUTO_BOOTSTRAP = prevAuto
+    if (prevOfflineDir === undefined) delete process.env.MQDH_BOOTSTRAP_OFFLINE
+    else process.env.MQDH_BOOTSTRAP_OFFLINE = prevOfflineDir
+    if (prevOfflineMode === undefined) delete process.env.MQDH_OFFLINE
+    else process.env.MQDH_OFFLINE = prevOfflineMode
+  }
+})
 
 test('bootstrap installs and smokes a real runtime, then reuses it', { skip: enabled ? false : 'MQDH_TEST_INSTALL is not 1' }, async (t) => {
   const platform = await detectPlatform()

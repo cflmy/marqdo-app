@@ -1,15 +1,14 @@
 /** Product-owned contributions to the inherited DSH shell. */
 import type { Context } from '@deepseek-ai/cordis'
-import type {} from '@deepseek-ai/dsh-api-remote-access/client'
-import type { PluginInventorySnapshot } from '@deepseek-ai/dsh-api-remotes/client'
 import type {} from '@deepseek-ai/dsh-client-locale/client'
 import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type { MainPanelId } from '@deepseek-ai/dsh-client-ui-layout/client'
 import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
+import type {} from '@deepseek-ai/dsh-client-ui-settings-account/client'
 import type {} from '@deepseek-ai/dsh-client-ui-sidebar/client'
 import type {} from '@deepseek-ai/dsh-client-ui-theme/client'
 import { en, zh } from './locales.ts'
-import { BRAND_ICON, MarqdoMark, MarqdoName, PluginInventory, PluginsIcon, Workbench, type WorkbenchTheme } from './Panels.tsx'
+import { AccountBrandLauncher, BRAND_ICON, MarqdoMark, MarqdoName, Workbench, type WorkbenchTheme } from './Panels.tsx'
 
 declare module '@deepseek-ai/dsh-client-ui-slots' {
   interface LocaleNamespaceMap {
@@ -19,14 +18,14 @@ declare module '@deepseek-ai/dsh-client-ui-slots' {
 }
 
 const NS = 'mqdh'
-const PLUGINS = 'plugins' as MainPanelId
 const MARQDO = 'marqdo' as MainPanelId
 
-/** Services used to register navigation, artwork and the read-only inventory. */
-export const inject = ['slots', 'locale', 'remote', 'remote.pluginInventory', 'remoteAccess', 'theme']
+/** Services used to register branding, favicon, and the Marqdo workbench entry. */
+export const inject = ['slots', 'locale', 'theme']
 
 /**
- * Add MQDH branding and the Marqdo entry to the existing shell.
+ * Add MQDH branding and the Marqdo entry to the existing shell while leaving
+ * the upstream DSH Plugins page intact.
  * @param ctx - Browser context for the product profile.
  */
 export function apply(ctx: Context): void {
@@ -62,6 +61,8 @@ export function apply(ctx: Context): void {
     ctx.slots.register({ name: 'sidebar.brand.name', locale: NS }, MarqdoName))
   ctx.slots.inject('conversation.hero.brand.mark', () =>
     ctx.slots.register({ name: 'conversation.hero.brand.mark' }, MarqdoMark))
+  ctx.slots.inject('settings.launcher.brand', () =>
+    ctx.slots.register({ name: 'settings.launcher.brand', locale: NS }, AccountBrandLauncher))
 
   const workbenchScheme: WorkbenchTheme['hooks']['workbenchScheme'] = {
     getSnapshot: () => ctx.theme.getTheme().active.colorScheme,
@@ -75,23 +76,5 @@ export function apply(ctx: Context): void {
       ctx.slots.register({
         name: 'sidebar.panellist', id: MARQDO, order: 1, label: () => t('marqdo'),
       }, MarqdoMark))
-  })
-
-  const loadInventory = async (): Promise<PluginInventorySnapshot['entries']> => {
-    const result = await ctx.remote.pluginInventory.list()
-    if (!result.ok) throw new Error('Plugin inventory is unavailable')
-    return result.value.entries
-  }
-
-  ctx.remoteAccess.whenAccess('pluginInventory/list', function* () {
-    yield ctx.slots.inject('main', function* () {
-      yield ctx.slots.register({
-        name: 'main', key: PLUGINS, locale: NS, inject: () => ({ loadInventory }),
-      }, PluginInventory)
-      yield ctx.slots.inject('sidebar.panellist', () =>
-        ctx.slots.register({
-          name: 'sidebar.panellist', id: PLUGINS, order: 0, label: () => t('plugins'),
-        }, PluginsIcon))
-    })
   })
 }

@@ -3,33 +3,252 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>MQDH</title>
+<title>Marqdo Harness</title>
+<link rel="icon" href="marqdo-logo-black.png" type="image/png">
+<link rel="icon" href="marqdo-logo-white.png" type="image/png" media="(prefers-color-scheme: dark)">
 <style>
-  :root { color-scheme: light dark; }
+  :root {
+    color-scheme: light dark;
+    --bg: light-dark(#f8f9fa, #191a1c);
+    --surface: light-dark(#ffffff, #222427);
+    --active-surface: light-dark(#f7f8f7, #292c29);
+    --ink: light-dark(#1f2328, #ecedf0);
+    --muted: light-dark(#646a73, #a7acb4);
+    --line: light-dark(#e5e7eb, #35383d);
+    --track: light-dark(#e6e8e5, #373a3d);
+    --accent: light-dark(#445435, #9eb48c);
+    --warn-bg: light-dark(#f6ecdc, #3f3122);
+    --warn-ink: light-dark(#764e1f, #f2c89a);
+    --danger-bg: light-dark(#fbeeee, #3c2324);
+    --danger-ink: light-dark(#9d3435, #f4a7a7);
+    --radius: 14px;
+    font: 14px / 1.5 -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC',
+      'Hiragino Sans GB', 'Microsoft YaHei', sans-serif;
+  }
+  * { box-sizing: border-box; }
   html, body { height: 100%; margin: 0; }
-  body { display: grid; place-items: center; font: 14px/1.6 system-ui, sans-serif; background: Canvas; color: CanvasText; }
-  main { max-width: 32rem; padding: 2rem; text-align: center; }
-  h1 { font-size: 1.25rem; margin: 0 0 .5rem; }
-  p { margin: 0; opacity: .72; }
-  progress { width: 100%; margin: 1rem 0 .25rem; accent-color: Highlight; }
-  #failure { margin-top: 1rem; overflow-wrap: anywhere; }
-  #retry { margin-top: 1rem; padding: .4rem .8rem; }
+  body {
+    display: grid;
+    place-items: center;
+    padding: 24px;
+    background: var(--bg);
+    color: var(--ink);
+  }
+  .card {
+    width: min(100%, 540px);
+    padding: 32px 32px 28px;
+    border-radius: var(--radius);
+    border: 1px solid var(--line);
+    background: var(--surface);
+    box-shadow: 0 2px 16px rgba(0, 0, 0, 0.04);
+  }
+  .brand {
+    display: block;
+    width: 34px;
+    height: 34px;
+    margin-bottom: 14px;
+    object-fit: contain;
+  }
+  @media (prefers-color-scheme: dark) {
+    .brand { content: url('marqdo-logo-white.png'); }
+  }
+  h1 {
+    margin: 0 0 6px;
+    font-size: 22px;
+    line-height: 1.3;
+    font-weight: 600;
+    letter-spacing: -0.01em;
+  }
+  .subtitle {
+    margin: 0 0 24px;
+    color: var(--muted);
+    font-size: 13px;
+  }
+  .steps {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+  }
+  .step {
+    padding: 14px 4px;
+    border-top: 1px solid var(--line);
+    transition: background-color 140ms ease, border-color 140ms ease;
+  }
+  .step:first-child { border-top-color: transparent; padding-top: 4px; }
+  .step[data-state="running"] {
+    margin: 6px -14px;
+    padding: 14px 16px;
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    background: var(--active-surface);
+  }
+  .step[data-state="running"] + .step { border-top-color: transparent; }
+  .step-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  .step-title {
+    font-size: 14px;
+    font-weight: 500;
+    color: var(--ink);
+  }
+  .step[data-state="pending"] .step-title { color: var(--muted); font-weight: 400; }
+  .step-meta {
+    font-size: 13px;
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+  .step[data-state="degraded"] .step-meta { color: var(--warn-ink); }
+  .step[data-state="failed"] .step-meta { color: var(--danger-ink); }
+  .step-note {
+    margin: 6px 0 0;
+    font-size: 12px;
+    color: var(--muted);
+    overflow-wrap: anywhere;
+  }
+  .step[data-state="degraded"] .step-note {
+    padding: 6px 10px;
+    border-radius: 8px;
+    background: var(--warn-bg);
+    color: var(--warn-ink);
+  }
+  .bar-track {
+    position: relative;
+    height: 7px;
+    margin-top: 10px;
+    border-radius: 999px;
+    background: var(--track);
+    overflow: hidden;
+  }
+  .bar-fill {
+    height: 100%;
+    width: 0%;
+    border-radius: 999px;
+    background: var(--accent);
+    transition: width 120ms linear;
+  }
+  .bar-track[data-indeterminate="true"] .bar-fill {
+    width: 34%;
+    animation: mqdh-indeterminate 1.35s ease-in-out infinite;
+  }
+  @keyframes mqdh-indeterminate {
+    0% { transform: translateX(-110%); }
+    100% { transform: translateX(310%); }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .bar-track[data-indeterminate="true"] .bar-fill {
+      animation: none;
+      width: 100%;
+      opacity: 0.45;
+    }
+  }
+  .failure {
+    margin-top: 18px;
+    padding: 14px 16px;
+    border-radius: 10px;
+    background: var(--danger-bg);
+    color: var(--danger-ink);
+    overflow-wrap: anywhere;
+  }
+  .failure-title {
+    margin: 0 0 6px;
+    font-weight: 600;
+    font-size: 14px;
+  }
+  .failure p {
+    margin: 4px 0;
+    font-size: 13px;
+  }
+  .failure-log {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 12px;
+    opacity: 0.9;
+  }
+  .actions {
+    margin-top: 12px;
+    display: flex;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .btn {
+    padding: 7px 14px;
+    border-radius: 8px;
+    border: 1px solid var(--line);
+    background: var(--surface);
+    color: var(--ink);
+    font: inherit;
+    font-size: 13px;
+    font-weight: 500;
+    cursor: pointer;
+  }
+  .btn:hover:not(:disabled) { border-color: var(--accent); }
+  .btn:disabled { opacity: 0.6; cursor: default; }
+  .sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+    border: 0;
+  }
 </style>
 <script src="startup.js" defer></script>
 </head>
 <body>
-<main>
-  <h1>MQDH 正在启动工作台…</h1>
-  <p id="status" role="status">正在准备运行环境…</p>
-  <div id="transfer" hidden>
-    <progress id="progress" aria-label="MQDH 运行依赖下载"></progress>
-    <p id="bytes"></p>
-  </div>
-  <div id="failure" role="alert" hidden>
+<main class="card">
+  <img class="brand" src="marqdo-logo-black.png" width="34" height="34" alt="">
+  <h1 id="headline">正在准备 Marqdo Harness</h1>
+  <p class="subtitle" id="subtitle">首次启动完成后会自动打开工作台。</p>
+  <p id="live-status" class="sr-only" role="status" aria-live="polite">正在准备运行环境…</p>
+  <ol class="steps" id="steps">
+    <li class="step" data-phase="download" data-state="pending">
+      <div class="step-head">
+        <span class="step-title">下载运行依赖</span>
+        <span class="step-meta">等待中</span>
+      </div>
+    </li>
+    <li class="step" data-phase="verify" data-state="pending">
+      <div class="step-head">
+        <span class="step-title">校验安装文件</span>
+        <span class="step-meta">等待中</span>
+      </div>
+    </li>
+    <li class="step" data-phase="extract" data-state="pending">
+      <div class="step-head">
+        <span class="step-title">解压运行环境</span>
+        <span class="step-meta">等待中</span>
+      </div>
+    </li>
+    <li class="step" data-phase="bootstrap" data-state="pending" hidden>
+      <div class="step-head">
+        <span class="step-title">准备 Marqdo 运行时</span>
+        <span class="step-meta">等待中</span>
+      </div>
+    </li>
+    <li class="step" data-phase="launch" data-state="pending">
+      <div class="step-head">
+        <span class="step-title">启动并打开工作台</span>
+        <span class="step-meta">等待中</span>
+      </div>
+    </li>
+  </ol>
+  <section id="failure" class="failure" role="alert" hidden>
+    <p class="failure-title">启动未能完成</p>
     <p id="detail"></p>
-    <p>诊断日志位于用户数据目录的 logs/mqdh-desktop.log。</p>
-    <button id="retry" type="button">重试启动</button>
-  </div>
+    <p class="failure-log" id="log-hint">诊断日志：用户数据目录/logs/mqdh-desktop.log</p>
+    <p>上一个可用组合和用户数据均已保留。</p>
+    <div class="actions">
+      <button id="retry" class="btn" type="button">重试启动</button>
+    </div>
+  </section>
 </main>
 </body>
 </html>

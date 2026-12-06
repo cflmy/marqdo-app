@@ -234,6 +234,9 @@ export interface InstallSmokeContext {
   readonly bundleDigest: string
 }
 
+/** Ordered lifecycle stages reported by {@link EcosystemManager.install}. */
+export type InstallStage = 'discover' | 'download' | 'extract' | 'bundle' | 'verify' | 'smoke' | 'activate'
+
 /** Options for one runtime install transaction. */
 export interface InstallOptions {
   /** Exact release version/tag or target commit. */
@@ -242,6 +245,8 @@ export interface InstallOptions {
   readonly platform?: string | undefined
   /** Real byte progress from the download. */
   readonly onProgress?: ((progress: { received: number; total: number | null }) => void) | undefined
+  /** Stage transition callback fired at real archive/verify/activation boundaries. */
+  readonly onStage?: ((stage: InstallStage, detail?: string) => void) | undefined
   /** Extra pre-activation smoke; a throw aborts activation. */
   readonly smoke?: ((context: InstallSmokeContext) => Promise<void>) | undefined
   /** Cancellation forwarded to the download and smoke process. */
@@ -524,12 +529,14 @@ export class EcosystemManager {
   async install(options: InstallOptions = {}): Promise<InstallResult> {
     return await withLock(join(this.#layout.ecosystem, 'install.lock'), async () => {
       const platform = options.platform ?? targetTriple()
+      options.onStage?.('discover', platform)
       const candidate = options.offlineArchive?.candidate
         ?? await discoverRelease('cli', { network: this.#network, version: options.version, platform })
       const staging = join(this.#layout.staging, `install-${Date.now()}-${randomBytes(4).toString('hex')}`)
       await mkdir(staging, { recursive: true, mode: 0o700 })
       try {
         const archive = join(staging, candidate.assetName)
+        options.onStage?.('download', candidate.assetName)
         if (options.offlineArchive === undefined) {
           await downloadAsset(candidate, archive, this.#network, options.onProgress, options.signal)
         } else {
@@ -544,6 +551,7 @@ export class EcosystemManager {
         }
         const tree = join(staging, 'tree')
         await mkdir(tree, { recursive: true, mode: 0o700 })
+        options.onStage?.('extract', candidate.assetName)
         await extractArchive(await readFile(archive), candidate.assetName, tree)
         const root = await locateRoot(tree)
         if (!await isDirectory(join(root, 'stdlib'))) {
@@ -551,18 +559,21 @@ export class EcosystemManager {
           if (!bundleCandidate) {
             throw new EcosystemError('standalone CLI archive has no stdlib directory and no companion Std Bundle candidate')
           }
+          options.onStage?.('bundle', bundleCandidate.assetName)
           const bundleArchive = join(staging, bundleCandidate.assetName)
           await downloadBundle(bundleCandidate, bundleArchive, this.#network, options.signal)
           const stdlibDir = join(root, 'stdlib')
           await mkdir(stdlibDir, { recursive: true, mode: 0o755 })
           await extractTarGz(await readFile(bundleArchive), stdlibDir)
         }
+        options.onStage?.('verify', candidate.tag)
         const info = await verifyRelease(root, candidate, platform)
         const stdlib = info.stdlib
         if (!stdlib) throw new EcosystemError('release manifest has no adjacent Bundle identity')
         if (info.product_version !== candidate.tag.replace(/^v/, '')) {
           throw new EcosystemError(`release version mismatch: manifest=${info.product_version}, tag=${candidate.tag}`)
         }
+        options.onStage?.('smoke', info.product_version)
         // A real invocation, not a file-existence check.
         const smoke = await runProcess(join(root, runtimeBinaryName('marqdo')), ['--version'], {
           cwd: root,
@@ -582,6 +593,7 @@ export class EcosystemManager {
           sourceSha: info.source_sha ?? null,
           bundleDigest: stdlib.tree_digest,
         })
+        options.onStage?.('activate', info.product_version)
         const id = `${candidate.component}-${info.product_version}-${candidate.assetSha256.slice(0, 12)}`
         const target = join(this.#layout.environments, id)
         if (await isDirectory(target)) {
