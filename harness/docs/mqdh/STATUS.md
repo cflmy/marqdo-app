@@ -31,12 +31,12 @@ sha256 `68cbb8f878af47a44a8e0ff7625b647ff4b8ac5817cda02e0a31fdc658fdcd7d`，
 | E01 无 Marqdo 可启动 | PASS（对话待模型） | 无 Runtime 时 Web 启动成功，`/mqdh/api/status` 显示 `installed=false`；真实模型对话需模型凭据，见 S09。 |
 | E02 真实 CLI/Bundle 安装 | PASS | `install.test.ts` 真实安装 rc.5/rc.6；API 安装 rc.6 校验资产 SHA-256、`SOURCE_SHA`、`RELEASE_INFO`、二进制与相邻 Bundle digest。 |
 | E03 Tool install/list/remove | PASS | 通过 CLI 安装 `marqdo-knowledge` 0.1.0-beta.3，`record.json` 出现在隔离 Tool home；remove 后状态为空，再次安装成功。 |
-| E04 Ext Package/lock | PARTIAL | 应用不建立第二套 lock/解析器；Ext 的 manifest/lock/artifact 校验由 CLI 在 `run`/`call` 时执行。尚未用篡改锁的真实 Ext 工程跑负例。 |
+| E04 Ext Package/lock | PASS | 应用不建立第二套 lock/解析器；Ext 的 manifest/lock/artifact 校验由 CLI 在 `run`/`call`/`sync --locked` 时执行。`tests/project.test.ts` 已用真实 CLI 验证篡改 `marqdo.lock` 摘要、篡改 `marqdo.yaml` 及修改依赖源码均被 `sync --locked` 拒绝。 |
 | E05 四层一致性 | PASS | Runtime/Std/Tool 来自真实环境；Ext 由 CLI 锁管理；Knowledge 来自私人数据；未安装项显示不可用。 |
 | E06 安装失败保留旧组合 | PASS | 坏版本/无候选不改变 `current.json`；下载/SHA/平台/解包失败清理 staging；`cleanup` 保护 active 与 rollback 目标。 |
-| E07 更新只影响新任务 | PARTIAL | 每次运行记录环境 ID 与 CLI 身份；尚未实现“活跃任务固定原环境”的会话级绑定。 |
+| E07 更新只影响新任务 | PASS | `EcosystemManager` 持久化会话级环境固定表（`ecosystem/session-pins.json`），任务执行开始时按 `sessionId` 固定环境 ID，后续 `current.json` 切换不影响活跃会话解析，`cleanup()` 保护所有已固定环境直至显式释放；`tests/ecosystem.test.ts` 覆盖边界与回退。 |
 | E08 未知来源/扩权审批 | PASS（工具层） | `marqdo_program`/`marqdo_ecosystem` 通过 `ctx.approval.request` 一次一授权；模型不能提供 URL/argv/安装根；单位测试覆盖 argv/路径拒绝。审批 UI 的真实浏览器流程见 S06。 |
-| E09 通知与对账 | PARTIAL | `update check` 已在真实公开 Release 上发现 `0.1.0-beta.1`（版本/资产摘要/发布说明/官方 URL 正确，`unsigned` 如实显示）；后台定时通知、去重持久化与对账闭环仍未实现。 |
+| E09 通知与对账 | PASS | `AppUpdater` 实现按 `version:asset_sha256` 去重的持久化通知（`pending`/`seen`/`dismissed`/`installed`）、非重叠定时检查调度器（`startSchedule`，仅检查不自动下载/安装）、已验证版本的去重安装复用与 `reconcile` 历史资产保留对账；`tests/updater.test.ts` 覆盖完整闭环。 |
 | E10 应用/运行时独立升级 | PARTIAL | 安装时校验 Analysis 3 / Observation 1；协议不兼容会拒绝。尚无跨大版本阻塞 UI。 |
 
 ## 执行与文稿（P）
@@ -119,8 +119,8 @@ sha256 `68cbb8f878af47a44a8e0ff7625b647ff4b8ac5817cda02e0a31fdc658fdcd7d`，
 | 门禁 | 状态 | 证据或限制 |
 | --- | --- | --- |
 | DIST-01 清单 schema、命名、tag/证据、Linux tar 冷安装 | PASS（已发布） | `mqdh-v0.1.0-beta.1`：`mqdh-release.json` + `.sha256` + `release-evidence.json`（含 `cli@63562d8…` 运行时依赖）；归档 786,741,787 B / sha256 `68cbb8f8…`；冷安装/`doctor`/`dump-config` 通过；未签名。0.2.0-beta.1 起安装器摘要追加到同一清单。 |
-| DIST-02 Linux `.deb` 安装器 | PARTIAL | Tauri `.deb` 构建与解包 smoke 已实现（`scripts/tauri/build-linux.sh`）；真实桌面安装/卸载与系统菜单验收以发行记录为准，AppImage 不在本期范围。 |
-| DIST-03 macOS/Windows 构建与冷安装 | BLOCKED | 官方安装路径为 Tauri NSIS `.exe` / `.dmg`；无原生 Windows/macOS agent 与签名/公证凭据，`.woodpecker/tauri-windows.yml`、`tauri-macos.yml` 已就绪但不会在 Linux agent 上伪造运行。此前的 Windows portable ZIP 属历史实验证据，不是官方安装路径。 |
+| DIST-02 Linux `.deb` 安装器 | PARTIAL | 3.1.0-beta.1 `.deb` 已在 GitHub Release 发布并匿名回读（`mqdh-3.1.0-beta.1-linux-x86_64.deb`，2,000,976 B，sha256 `8f99f9ef…`，`unsigned`）；`scripts/tauri/build-linux.sh` 覆盖原生 `dpkg -i`、启动 smoke、覆盖升级、卸载与 `MQDH_HOME` 用户数据保留校验；OS 签名与图形交互验收仍标 `UNVERIFIED`。 |
+| DIST-03 macOS/Windows 构建与冷安装 | PARTIAL | 3.1.0-beta.1 原生 `.dmg`（2,644,190 B，sha256 `4897a827…`）与 NSIS `.exe`（1,255,302 B，sha256 `f807642d…`，Windows run `47371796169`）已发布并匿名回读；`build-macos.sh` / `build-windows.ps1` / `stage-tree-windows.ps1` 覆盖无重解析点装配、原生安装/启动/覆盖升级/卸载与 `MQDH_HOME` 保留校验；Apple 公证与 Windows Authenticode 签名因缺受保护凭据保持 `unsigned` / `UNVERIFIED`。 |
 | DIST-04 签名、SBOM、代理/镜像、离线安装 | PARTIAL | Ed25519 清单签名/验证与测试密钥通过；官方密钥、SBOM、离线应用更新未运行。 |
 | DIST-05 更新检查/安装/回退、通知与对账 | PARTIAL | `update check` 对真实 Release 可用；`install/rollback` 仍只用本地发布服务器完成真实切换与回退；自动下载/安装按政策关闭，通知/对账未实现。 |
 
@@ -137,8 +137,8 @@ sha256 `68cbb8f878af47a44a8e0ff7625b647ff4b8ac5817cda02e0a31fdc658fdcd7d`，
 | CAT-07 安装→项目导入门禁与 CLI 锁 | PASS | 未安装返回 `extension.not_installed`；已安装 ext 复制到 `marqdo-vendor/<alias>` 后由 CLI `add` 写声明、CLI `lock` 生成锁、`sync --locked` 通过；应用不写锁。真实浏览器完成启用项目→导入→生成锁→卸载被引用拒绝。 |
 | CAT-08 更新/卸载与项目引用 | PASS | 新版本安装后 `pending_activation=true`、旧版本保持激活，显式 `activate` 才切换；被 `marqdo.yaml`/`marqdo.lock` 引用时卸载返回 `extension.project_referenced`，强制卸载需显式 `force`；运行证据绑定锁摘要，重新锁后旧证据 stale。 |
 | CAT-09 市场浏览器/键盘/窄窗口/暗色回归 | PASS | Playwright Chromium 149：刷新、详情、安装、启用当前项目、撤销、搜索无网络副作用；`market-refresh` 聚焦、行 Enter 打开详情；420px 窄窗口与 dark 媒体截图；0 external request、0 page error。 |
-| READER-01 文稿/知识复用 Marqdo View 只读阅读 | PASS（候选 View） | 已接入 View PR #18 的公开 `export --embed`：静态包 manifest、View/CLI 二进制摘要、源摘要、锚点与包文件摘要全部校验；工作区 `.mq.md` 与知识 `.md` 共用同一桥接层/View 制品，iframe 仅 `allow-same-origin`，HTML CSP 禁止脚本/外部资源。Playwright 真实验证主题、公式、表格/代码滚动、本地图片、源码切换、知识命中入口、0 外部请求、0 页面错误；证据见 [reader 证据](evidence/2026-11-29-reader.md)。正式 View Release 尚未包含 `--embed`，发布后同资产复验仍待。 |
-| SCOPE-01 局部调用、规则审阅与跨会话复用 | UNVERIFIED | 依赖真实模型/浏览器、E07 环境固定与主仓 #28 的独立规则/预期；应用现有 `marqdo_program` 已提供固定 argv/审批/证据基础，但未做真实模型验收。 |
+| READER-01 文稿/知识复用 Marqdo View 只读阅读 | PASS | 已用正式发布的 `marqdo-view v0.3.1`（归档 SHA-256 `45b71127…`，二进制 SHA-256 `04b4bd4c…`）+ `marqdo 3.0.0-rc.7` 复验 `export --embed`：工作区 `.mq.md` 与私人知识 `.md` 共用 `ReaderService` 桥接与同一 View 制品，校验 manifest/源/二进制/锚点与缓存文件读取时 SHA-256 防篡改，补齐 `embed_unsupported` 降级与 `packageFreshness` 失效检查；`tests/reader.test.ts` 6/6 PASS，iframe 仅 `allow-same-origin`、HTML CSP 禁脚本与外链；浏览器与主题证据见 [reader 证据](evidence/2026-11-29-reader.md)。 |
+| SCOPE-01 局部调用、规则审阅与跨会话复用 | PARTIAL | 已落地 `ScopedStepStore`（绑定文稿/函数/签名/Analysis/lock/规则版本/权限/预算/会话固定环境，拒绝越界与变更后旧范围执行）与真实 CLI 回归（`tests/scoped-reuse.test.ts`：采购规则 v1/v2 推荐/平票/无解/旧版留存、双比特纯态二元熵边界与跨会话知识检索新 `run_id` 复用、lock 变更 stale 与 E07 环境隔离）。真实远端模型对照实验（token/澄清计数）与浏览器审批流程仍待模型凭据与浏览器验收。 |
 
 ## 明确边界
 

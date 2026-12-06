@@ -8,8 +8,11 @@
 
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
+import { generateKeyPairSync, sign as signCrypto } from 'node:crypto'
 import { readdirSync } from 'node:fs'
 import { copyFile, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
+import { createServer } from 'node:http'
+import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -21,6 +24,8 @@ import { digestFile, writeJsonAtomic } from '../src/core/fsx.ts'
 import { EgressClient } from '../src/network/client.ts'
 import { defaultMarketConfig, parseMarketConfig } from '../src/market/config.ts'
 import type { MarketSourceConfig } from '../src/market/config.ts'
+import { verifyMarketSignature } from '../src/market/contract.ts'
+import { selectAsset } from '../src/market/discovery.ts'
 import { MarketIndexService } from '../src/market/index.ts'
 import { CapabilityStore } from '../src/market/capabilities.ts'
 import type { MarqdoCli } from '../src/execution/cli.ts'
@@ -405,5 +410,280 @@ test('installed payload retains the archive digest and byte size', async () => {
     assert.match(installed.version.path, /^local-ext-demo\/0\.1\.0-[0-9a-f]{12}$/)
   } finally {
     await cleanup(join(f.home, '..'))
+  }
+})
+
+test('Ed25519 market signatures verify cleanly, fail closed when tampered, and never gate unsigned entries (M5)', async () => {
+  const { publicKey, privateKey } = generateKeyPairSync('ed25519')
+  const pubPem = publicKey.export({ type: 'spki', format: 'pem' }).toString()
+  const f = await fixture()
+  try {
+    const archivePath = join(f.source, 'demo-0.1.0.tar.gz')
+    const digest = (await digestFile(archivePath)).replace(/^sha256:/, '')
+    const sigValue = signCrypto(null, Buffer.from(`sha256:${digest}`, 'utf8'), privateKey).toString('base64')
+
+    // 1. Valid Ed25519 signature with supplied public key -> verified.
+    const baseEntry = {
+      kind: 'ext',
+      id: 'demo',
+      name: 'Demo Ext',
+      summary: 'Signed demo',
+      version: '0.1.0',
+      asset: { name: 'demo-0.1.0.tar.gz', path: 'demo-0.1.0.tar.gz' },
+    }
+    await rewriteEntry(f, {
+      ...baseEntry,
+      signature: { algorithm: 'ed25519', key_id: 'key-1', value: sigValue },
+    })
+    await f.market.refresh({ force: true })
+    const verified = await f.capabilities.install('local:ext:demo', { publicKeyPem: pubPem })
+    assert.equal(verified.version.signature.status, 'verified')
+
+    // 2. Tampered signature with supplied public key -> fails closed with market.signature_invalid.
+    const f2 = await fixture()
+    try {
+      await rewriteEntry(f2, {
+        ...baseEntry,
+        signature: { algorithm: 'ed25519', key_id: 'key-1', value: Buffer.from('bad-sig').toString('base64') },
+      })
+      await f2.market.refresh({ force: true })
+      await assert.rejects(
+        f2.capabilities.install('local:ext:demo', { publicKeyPem: pubPem }),
+        (error: unknown) => error instanceof MarketError && error.code === MARKET_ERROR.signatureInvalid,
+      )
+      // Same signed entry without a verification key remains `present` and is not centrally blocked.
+      const unverifiedPresent = verifyMarketSignature(digest, {
+        status: 'present', algorithm: 'ed25519', key_id: 'key-1', value: sigValue,
+      })
+      assert.equal(unverifiedPresent.status, 'present')
+    } finally {
+      await cleanup(join(f2.home, '..'))
+    }
+  } finally {
+    await cleanup(join(f.home, '..'))
+  }
+})
+
+test('cross-platform asset selection prefers Windows zip and POSIX tar.gz and installs zip archives safely (M5)', async () => {
+  const assets = [
+    { name: 'ext-0.1.0-x86_64-unknown-linux-gnu.tar.gz', size: 10, url: 'https://example.invalid/linux.tar.gz' },
+    { name: 'ext-0.1.0-aarch64-apple-darwin.tar.gz', size: 10, url: 'https://example.invalid/macos.tar.gz' },
+    { name: 'ext-0.1.0-x86_64-pc-windows-msvc.zip', size: 10, url: 'https://example.invalid/win.zip' },
+  ]
+  assert.equal(selectAsset({ assets }, 'x86_64-pc-windows-msvc')?.name, 'ext-0.1.0-x86_64-pc-windows-msvc.zip')
+  assert.equal(selectAsset({ assets }, 'aarch64-apple-darwin')?.name, 'ext-0.1.0-aarch64-apple-darwin.tar.gz')
+  assert.equal(selectAsset({ assets }, 'x86_64-unknown-linux-gnu')?.name, 'ext-0.1.0-x86_64-unknown-linux-gnu.tar.gz')
+
+  const root = await mkdtemp(join(tmpdir(), 'mqdh-market-zip-'))
+  try {
+    const home = join(root, 'home')
+    const workspace = join(root, 'workspace')
+    const source = join(root, 'source')
+    const payload = join(root, 'payload')
+    await mkdir(workspace, { recursive: true })
+    await mkdir(source, { recursive: true })
+    await mkdir(join(payload, 'demo-win'), { recursive: true })
+    await writeFile(join(payload, 'demo-win', 'index.mq.md'), '# @knowledge Win\n\n## @exec ping\n\n`return 1`\n')
+    const zipPath = join(source, 'demo-0.1.0-x86_64-pc-windows-msvc.zip')
+    execFileSync('python3', ['-m', 'zipfile', '-c', zipPath, join(payload, 'demo-win')], { stdio: 'pipe' })
+    const sha256 = (await digestFile(zipPath)).replace(/^sha256:/, '')
+    await writeJsonAtomic(join(source, 'index.json'), {
+      schema: 'marqdo.mqdh.market.directory',
+      schema_version: 1,
+      entries: [{
+        kind: 'ext',
+        id: 'demo-win',
+        name: 'Demo Windows ZIP',
+        version: '0.1.0',
+        asset: { name: 'demo-0.1.0-x86_64-pc-windows-msvc.zip', path: 'demo-0.1.0-x86_64-pc-windows-msvc.zip', sha256 },
+      }],
+    })
+    const layout = await ensureMdhHome(home)
+    const network = await EgressClient.open(layout)
+    const market = new MarketIndexService(layout, network)
+    await market.saveConfig({
+      schema: 'marqdo.mqdh.market',
+      schema_version: 1,
+      cache_ttl_ms: 60_000,
+      offline: false,
+      sources: [{
+        id: 'win-dir', kind: 'directory', label: 'Win Dir',
+        base: null, path: source, owners: [], topics: [], repositories: [], default_kind: 'ext',
+      }],
+    })
+    await market.refresh({ force: true })
+    const capabilities = new CapabilityStore({
+      layout, network, market,
+      cli: async () => undefined, toolHome: async () => undefined, workspace: () => workspace,
+    })
+    const installed = await capabilities.install('win-dir:ext:demo-win')
+    assert.equal(installed.activated, true)
+    assert.ok(installed.capability.active_path !== null)
+    const extracted = await readFile(join(installed.capability.active_path, 'index.mq.md'), 'utf8')
+    assert.match(extracted, /@knowledge Win/)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('real build-required extension builds on explicit consent and rolls back cleanly on build failure (M5)', async () => {
+  const f = await fixture()
+  try {
+    const baseEntry = {
+      kind: 'ext',
+      id: 'demo',
+      name: 'Demo Build Ext',
+      summary: 'Build demo',
+      version: '0.1.0',
+      asset: { name: 'demo-0.1.0.tar.gz', path: 'demo-0.1.0.tar.gz' },
+    }
+    await rewriteEntry(f, {
+      ...baseEntry,
+      manifest: {
+        build: {
+          required: true,
+          command: [process.execPath, '-e', "require('node:fs').writeFileSync('built.marker', 'ok')"],
+          instructions: 'Run node build step',
+        },
+      },
+    })
+    await f.market.refresh({ force: true })
+    const built = await f.capabilities.install('local:ext:demo', { allowBuild: true })
+    assert.equal(built.activated, true)
+    assert.equal(built.version.build_executed, true)
+    assert.ok(built.capability.active_path !== null)
+    assert.equal(await readFile(join(built.capability.active_path, 'built.marker'), 'utf8'), 'ok')
+
+    // Failing build aborts staging and leaves capability uninstalled.
+    const fFail = await fixture()
+    try {
+      await rewriteEntry(fFail, {
+        ...baseEntry,
+        manifest: {
+          build: {
+            required: true,
+            command: [process.execPath, '-e', 'process.exit(7)'],
+            instructions: 'Failing build step',
+          },
+        },
+      })
+      await fFail.market.refresh({ force: true })
+      await assert.rejects(
+        fFail.capabilities.install('local:ext:demo', { allowBuild: true }),
+        (error: unknown) => error instanceof MarketError && error.code === MARKET_ERROR.buildFailed,
+      )
+      assert.deepEqual(await fFail.capabilities.capabilities(), [])
+    } finally {
+      await cleanup(join(fFail.home, '..'))
+    }
+  } finally {
+    await cleanup(join(f.home, '..'))
+  }
+})
+
+test('remote Gitea market refresh works through a configured egress mirror (M5)', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'mqdh-market-mirror-'))
+  const payload = join(root, 'payload')
+  await mkdir(join(payload, 'demo'), { recursive: true })
+  await writeFile(join(payload, 'demo', 'index.mq.md'), '# @knowledge Mirrored\n')
+  const archivePath = join(root, 'demo-0.1.0-noarch.tar.gz')
+  await archiveOf(payload, archivePath)
+  const archiveBytes = await readFile(archivePath)
+  const sha256 = (await digestFile(archivePath)).replace(/^sha256:/, '')
+
+  let mirrorHits = 0
+  const mirror = createServer((req, res) => {
+    mirrorHits++
+    const path = req.url ?? '/'
+    if (path.startsWith('/api/v1/repos/search')) {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({
+        data: [{
+          full_name: 'cflmy/marqdo-ext-mirror',
+          name: 'marqdo-ext-mirror',
+          owner: { login: 'cflmy' },
+          topics: ['marqdo-ext'],
+          archived: false,
+          empty: false,
+          description: 'Mirrored extension',
+        }],
+      }))
+      return
+    }
+    if (path.startsWith('/api/v1/repos/cflmy/marqdo-ext-mirror/releases')) {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify([{
+        tag_name: 'v0.1.0',
+        prerelease: false,
+        draft: false,
+        target_commitish: 'a'.repeat(40),
+        created_at: '2026-12-01T00:00:00Z',
+        body: 'Mirrored release',
+        assets: [
+          {
+            name: 'demo-0.1.0-noarch.tar.gz',
+            size: archiveBytes.byteLength,
+            browser_download_url: 'https://primary.market.invalid/cflmy/marqdo-ext-mirror/releases/download/v0.1.0/demo-0.1.0-noarch.tar.gz',
+          },
+          {
+            name: 'demo-0.1.0-noarch.tar.gz.sha256',
+            size: 80,
+            browser_download_url: 'https://primary.market.invalid/cflmy/marqdo-ext-mirror/releases/download/v0.1.0/demo-0.1.0-noarch.tar.gz.sha256',
+          },
+        ],
+      }]))
+      return
+    }
+    if (path.endsWith('.sha256')) {
+      res.writeHead(200, { 'content-type': 'text/plain' })
+      res.end(`${sha256}  demo-0.1.0-noarch.tar.gz\n`)
+      return
+    }
+    if (path.endsWith('.tar.gz')) {
+      res.writeHead(200, { 'content-type': 'application/octet-stream' })
+      res.end(archiveBytes)
+      return
+    }
+    res.writeHead(404)
+    res.end('not found')
+  })
+  await new Promise<void>(resolve => mirror.listen(0, '127.0.0.1', () => resolve()))
+  const port = (mirror.address() as AddressInfo).port
+  try {
+    const layout = await ensureMdhHome(join(root, 'home'))
+    const network = await EgressClient.open(layout, {
+      releaseAuthority: 'https://primary.market.invalid',
+      allowLoopback: [`127.0.0.1:${port}`],
+      mirrors: { market: `http://127.0.0.1:${port}` },
+      audit: false,
+    })
+    const market = new MarketIndexService(layout, network)
+    await market.saveConfig({
+      schema: 'marqdo.mqdh.market',
+      schema_version: 1,
+      cache_ttl_ms: 60_000,
+      offline: false,
+      sources: [{
+        id: 'mirrored', kind: 'gitea', label: 'Mirrored Gitea',
+        base: 'https://primary.market.invalid',
+        path: null, owners: ['cflmy'], topics: ['marqdo-ext'], repositories: [], default_kind: 'ext',
+      }],
+    })
+    const index = await market.refresh({ force: true })
+    assert.ok(mirrorHits >= 3)
+    assert.equal(index.sources[0]?.status, 'ok')
+    assert.equal(index.entries.length, 1)
+    assert.equal(index.entries[0]?.id, 'marqdo-ext-mirror')
+
+    const capabilities = new CapabilityStore({
+      layout, network, market,
+      cli: async () => undefined, toolHome: async () => undefined, workspace: () => join(root, 'ws'),
+    })
+    const installed = await capabilities.install('mirrored:ext:marqdo-ext-mirror')
+    assert.equal(installed.activated, true)
+    assert.equal(installed.version.sha256, sha256)
+  } finally {
+    mirror.close()
+    await rm(root, { recursive: true, force: true })
   }
 })

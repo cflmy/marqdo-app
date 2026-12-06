@@ -26,10 +26,11 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use tauri::webview::{NewWindowResponse, PageLoadEvent};
 use tauri::{Manager, RunEvent, Url, WebviewUrl, WebviewWindowBuilder};
 
 mod runtime;
-use runtime::{RuntimeDependency, ensure_runtime};
+use runtime::{ensure_runtime, RuntimeDependency, StartupStatus};
 
 /// Product version embedded from the package manifest at compile time.
 const VERSION: &str = env!("MQDH_PRODUCT_VERSION");
@@ -50,7 +51,9 @@ const READY_TIMEOUT: Duration = Duration::from_secs(120);
 struct ShellState {
     child: Mutex<Option<Child>>,
     port: AtomicU16,
+    pending_login: Mutex<Option<Url>>,
     home: PathBuf,
+    starting: AtomicBool,
     stopping: AtomicBool,
 }
 
@@ -58,6 +61,10 @@ impl ShellState {
     /// Stop only the process tree this shell started, never unrelated services.
     fn stop(&self) {
         self.stopping.store(true, Ordering::SeqCst);
+        self.stop_backend();
+    }
+
+    fn stop_backend(&self) {
         let Some(mut child) = self.child.lock().ok().and_then(|mut guard| guard.take()) else {
             return;
         };
@@ -99,18 +106,146 @@ impl Drop for ShellState {
     }
 }
 
-/// Redact the readiness token before persisting diagnostics.
-fn redact(line: &str) -> String {
-    let mut value = line.to_string();
-    if let Some(index) = value.find("token=") {
-        let start = index + "token=".len();
-        let end = value[start..]
-            .find(|character: char| character == '&' || character.is_whitespace())
-            .map(|offset| start + offset)
-            .unwrap_or(value.len());
-        value.replace_range(start..end, "<redacted>");
+/// Whether `url` belongs to the loopback backend started by this shell or the
+/// Tauri bundle origin.
+fn is_local_origin(url: &Url, port: u16) -> bool {
+    if !matches!(url.scheme(), "http" | "https") {
+        return false;
     }
-    value
+    let host = url.host_str().unwrap_or_default();
+    (host == LOOPBACK && port != 0 && url.port() == Some(port)) || host == "tauri.localhost"
+}
+
+/// Whether the main WebView may navigate to `url` directly.
+fn is_allowed_navigation(url: &Url, port: u16) -> bool {
+    match url.scheme() {
+        "tauri" | "about" => true,
+        "http" | "https" => is_local_origin(url, port),
+        _ => false,
+    }
+}
+
+/// Whether `url` is an external `http(s)` destination that may be handed off to
+/// the user's system browser (for example DeepSeek OAuth authorization).
+fn is_external_web_url(url: &Url, port: u16) -> bool {
+    matches!(url.scheme(), "http" | "https") && !is_local_origin(url, port)
+}
+
+fn is_secret_delimiter(character: char) -> bool {
+    character.is_whitespace()
+        || matches!(character, '&' | '#' | '"' | '\'' | ')' | ']' | '}' | ',' | ';')
+}
+
+fn redact_key_values(input: &str) -> String {
+    const KEYS: [&str; 11] = [
+        "access_token=",
+        "refresh_token=",
+        "client_secret=",
+        "id_token=",
+        "api_key=",
+        "apikey=",
+        "secret=",
+        "token=",
+        "state=",
+        "code=",
+        "key=",
+    ];
+    let mut output = String::with_capacity(input.len());
+    let mut cursor = 0;
+    while cursor < input.len() {
+        let rest = &input[cursor..];
+        let lower = rest.to_ascii_lowercase();
+        let matched = KEYS.iter().find_map(|key| {
+            if !lower.starts_with(key) {
+                return None;
+            }
+            if cursor > 0 {
+                let prev = input[..cursor].chars().next_back()?;
+                if prev.is_ascii_alphanumeric() || prev == '_' || prev == '-' {
+                    return None;
+                }
+            }
+            Some(key.len())
+        });
+        if let Some(key_len) = matched {
+            output.push_str(&rest[..key_len]);
+            let value_rest = &rest[key_len..];
+            let end = value_rest
+                .find(is_secret_delimiter)
+                .unwrap_or(value_rest.len());
+            if end > 0 {
+                output.push_str("<redacted>");
+            }
+            cursor += key_len + end;
+            continue;
+        }
+        let Some(ch) = rest.chars().next() else {
+            break;
+        };
+        output.push(ch);
+        cursor += ch.len_utf8();
+    }
+    output
+}
+
+fn redact_bearer_and_api_keys(input: &str) -> String {
+    let mut output = String::with_capacity(input.len());
+    let mut cursor = 0;
+    while cursor < input.len() {
+        let rest = &input[cursor..];
+        let lower = rest.to_ascii_lowercase();
+        if lower.starts_with("bearer ") {
+            let boundary_ok = cursor == 0
+                || input[..cursor]
+                    .chars()
+                    .next_back()
+                    .map(|c| !c.is_ascii_alphanumeric())
+                    .unwrap_or(true);
+            if boundary_ok {
+                output.push_str(&rest[..7]);
+                let value_rest = &rest[7..];
+                let end = value_rest
+                    .find(is_secret_delimiter)
+                    .unwrap_or(value_rest.len());
+                if end > 0 {
+                    output.push_str("<redacted>");
+                }
+                cursor += 7 + end;
+                continue;
+            }
+        }
+        if rest.starts_with("sk-") {
+            let boundary_ok = cursor == 0
+                || input[..cursor]
+                    .chars()
+                    .next_back()
+                    .map(|c| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
+                    .unwrap_or(true);
+            if boundary_ok {
+                let value_rest = &rest[3..];
+                let token_len = value_rest
+                    .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+                    .unwrap_or(value_rest.len());
+                if token_len >= 8 {
+                    output.push_str("sk-<redacted>");
+                    cursor += 3 + token_len;
+                    continue;
+                }
+            }
+        }
+        let Some(ch) = rest.chars().next() else {
+            break;
+        };
+        output.push(ch);
+        cursor += ch.len_utf8();
+    }
+    output
+}
+
+/// Redact launch tokens, OAuth callback secrets, bearer tokens and API keys
+/// before persisting diagnostics.
+fn redact(line: &str) -> String {
+    redact_bearer_and_api_keys(&redact_key_values(line))
 }
 
 /// Append one line to the shell log; never fail startup because logging failed.
@@ -158,12 +293,21 @@ fn resolve_home() -> PathBuf {
     PathBuf::from(".mqdh")
 }
 
+fn prepare_home() -> Result<PathBuf, String> {
+    let home = std::path::absolute(resolve_home()).map_err(|error| error.to_string())?;
+    fs::create_dir_all(&home).map_err(|error| format!("cannot create MQDH_HOME: {error}"))?;
+    // The bootstrap checks canonical path boundaries on Unix (e.g. /var on macOS).
+    #[cfg(unix)]
+    let home = home.canonicalize().map_err(|error| format!("cannot resolve MQDH_HOME: {error}"))?;
+    Ok(home)
+}
+
 /// Locate a bundled runtime archive beside the executable (deb/windows layout).
 fn resolve_runtime(
     home: &Path,
     app: Option<&tauri::AppHandle>,
     executable: &Path,
-    on_status: &dyn Fn(&str),
+    on_status: &dyn Fn(StartupStatus),
 ) -> Result<(PathBuf, PathBuf), String> {
     if let Some(value) = std::env::var_os("MQDH_TAURI_TREE") {
         let tree = PathBuf::from(value);
@@ -175,7 +319,7 @@ fn resolve_runtime(
     if let Some(value) = option_env!("MQDH_RUNTIME_DEPENDENCY") {
         let dependency = RuntimeDependency::parse(value)?;
         let local = std::env::var_os("MQDH_TAURI_RUNTIME_ARCHIVE").map(PathBuf::from);
-        return ensure_runtime(local.as_deref(), Some(&dependency), home, on_status);
+        return ensure_runtime(local.as_deref(), Some(&dependency), home, app.is_none(), on_status);
     }
     let mut archives: Vec<PathBuf> = Vec::new();
     if let Some(app) = app {
@@ -205,26 +349,21 @@ fn resolve_runtime(
     archives.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources").join("mqdh-runtime.tar.gz"));
     for archive in archives {
         if archive.is_file() {
-            return ensure_runtime(Some(&archive), None, home, on_status);
+            return ensure_runtime(Some(&archive), None, home, app.is_none(), on_status);
         }
     }
     Err("bundled MQDH runtime archive is missing from the installation".to_string())
 }
 
 /// Locate the local workbench URL in the launcher's readiness output.
-fn extract_url(line: &str) -> Option<String> {
-    let marker = format!("http://{LOOPBACK}:");
-    let start = line.find(&marker)?;
-    let tail = line.get(start..)?;
-    let end = tail
-        .find(|character: char| character.is_whitespace())
-        .unwrap_or(tail.len());
-    let url = tail.get(..end)?.trim();
-    if url.contains("token=") {
-        Some(url.to_string())
-    } else {
-        None
-    }
+fn extract_url(line: &str) -> Option<Url> {
+    let url = Url::parse(line.strip_prefix("dsh web: ")?.trim()).ok()?;
+    (url.scheme() == "http"
+        && url.host_str() == Some(LOOPBACK)
+        && url.port().is_some()
+        && url.path() == "/"
+        && url.query_pairs().any(|(key, value)| key == "token" && !value.is_empty()))
+        .then_some(url)
 }
 
 /// Build the backend command with the existing launcher and product home.
@@ -259,32 +398,43 @@ fn backend_command(node: &Path, tree: &Path, home: &Path) -> Command {
 }
 
 /// Update the static startup splash with the current bootstrap stage.
-fn show_status(window: &tauri::WebviewWindow, message: &str) {
-    let escaped = serde_json::to_string(message).unwrap_or_else(|_| "\"正在准备 MQDH…\"".to_string());
-    let script = format!(
-        "var el = document.querySelector('#status') || document.querySelector('p'); if (el) el.textContent = {escaped};"
-    );
+fn show_status(window: &tauri::WebviewWindow, status: StartupStatus) {
+    let script = match status {
+        StartupStatus::Stage(message) => {
+            let message = serde_json::json!(message);
+            format!("window.mqdhStage({message});")
+        }
+        StartupStatus::Download { label, received, total } => {
+            let label = serde_json::json!(label);
+            let total = serde_json::json!(total);
+            format!("window.mqdhDownload({label}, {received}, {total});")
+        }
+    };
     let _ = window.eval(&script);
 }
 
 /// Render a static startup error inside the window without a second page build.
 fn show_error(window: &tauri::WebviewWindow, detail: &str) {
-    let escaped = serde_json::to_string(detail).unwrap_or_else(|_| "\"启动失败\"".to_string());
-    let script = format!(
-        "document.body.innerHTML = '<main style=\"max-width:36rem;padding:2rem;font:14px/1.7 system-ui,sans-serif\"><h1 style=\"font-size:1.15rem\">MQDH 未能启动本地工作台</h1><p>本地 Harness 服务启动超时或异常退出。应用只使用本机回环服务。</p><p style=\"opacity:.7\">请退出后重新打开；诊断日志位于用户数据目录的 logs/mqdh-desktop.log。</p><p style=\"opacity:.5;font-size:.85em\"></p></main>'; document.querySelector('p:last-child').textContent = {escaped};"
-    );
-    let _ = window.eval(&script);
+    let detail = serde_json::json!(redact(detail));
+    let _ = window.eval(&format!("window.mqdhStartupError({detail});"));
 }
 
 /// Test-only smoke: start the real bundled backend through the packaged tree
 /// without creating a window, so CI can prove resources + launcher + readiness
 /// on a headless Linux host. It never connects to a non-loopback origin.
 fn run_smoke() -> ! {
-    let home = resolve_home();
-    let _ = fs::create_dir_all(&home);
+    let home = match prepare_home() {
+        Ok(home) => home,
+        Err(error) => {
+            eprintln!("mqdh-desktop-smoke: FAIL {error}");
+            std::process::exit(1);
+        }
+    };
     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("mqdh-desktop"));
-    let (tree, node) = match resolve_runtime(&home, None, &exe, &|msg| {
-        eprintln!("mqdh-desktop-smoke: {msg}");
+    let (tree, node) = match resolve_runtime(&home, None, &exe, &|status| {
+        if let StartupStatus::Stage(message) = status {
+            eprintln!("mqdh-desktop-smoke: {message}");
+        }
     }) {
         Ok(value) => value,
         Err(error) => {
@@ -319,13 +469,9 @@ fn run_smoke() -> ! {
     std::thread::spawn(move || {
         let reader = BufReader::new(stdout);
         for line in reader.lines().map_while(Result::ok) {
-            if let Some(url) = extract_url(&line) {
-                if let Ok(parsed) = Url::parse(&url) {
-                    if let Some(port) = parsed.port() {
-                        let _ = ready_tx.send(port);
-                        return;
-                    }
-                }
+            if let Some(port) = extract_url(&line).and_then(|url| url.port()) {
+                let _ = ready_tx.send(port);
+                return;
             }
         }
     });
@@ -365,16 +511,16 @@ fn run_smoke() -> ! {
 
 fn start_workbench(app: &tauri::AppHandle, window: &tauri::WebviewWindow, state: &ShellState) -> Result<(), String> {
     let executable = std::env::current_exe().map_err(|error| error.to_string())?;
-    fs::create_dir_all(&state.home).map_err(|error| error.to_string())?;
-    let (tree, node) = resolve_runtime(&state.home, Some(app), &executable, &|msg| {
-        show_status(window, msg);
+    let home = prepare_home()?;
+    let (tree, node) = resolve_runtime(&home, Some(app), &executable, &|status| {
+        show_status(window, status);
     })?;
     let (stdout, stderr) = {
         let mut slot = state.child.lock().map_err(|error| error.to_string())?;
         if state.stopping.load(Ordering::SeqCst) {
             return Ok(());
         }
-        let mut child = backend_command(&node, &tree, &state.home).spawn()
+        let mut child = backend_command(&node, &tree, &home).spawn()
             .map_err(|error| format!("cannot start the MQDH backend: {error}"))?;
         let pipes = (child.stdout.take(), child.stderr.take());
         *slot = Some(child);
@@ -387,9 +533,7 @@ fn start_workbench(app: &tauri::AppHandle, window: &tauri::WebviewWindow, state:
             for line in BufReader::new(stdout).lines().map_while(Result::ok) {
                 log_line(&home, &format!("backend: {line}"));
                 if let Some(url) = extract_url(&line) {
-                    if let Some(port) = Url::parse(&url).ok().and_then(|url| url.port()) {
-                        let _ = ready.send((url, port));
-                    }
+                    let _ = ready.send(url);
                 }
             }
         });
@@ -402,11 +546,19 @@ fn start_workbench(app: &tauri::AppHandle, window: &tauri::WebviewWindow, state:
             }
         });
     }
-    let (url, port) = signal.recv_timeout(READY_TIMEOUT).map_err(|_| "本地服务在 120 秒内未就绪")?;
+    let url = signal.recv_timeout(READY_TIMEOUT).map_err(|error| match error {
+        mpsc::RecvTimeoutError::Disconnected => "本地服务在就绪前退出",
+        mpsc::RecvTimeoutError::Timeout => "本地服务在 120 秒内未就绪",
+    })?;
+    let port = url.port().ok_or("本地服务没有提供就绪端口")?;
     state.port.store(port, Ordering::SeqCst);
     log_line(&state.home, &format!("ready: origin=http://{LOOPBACK}:{port}"));
-    let url = serde_json::to_string(&url).map_err(|error| error.to_string())?;
-    window.eval(&format!("window.location.replace({url});")).map_err(|error| error.to_string())
+    let mut base = url.clone();
+    base.set_query(None);
+    // Start on the loopback origin before redeeming the launch token. WebKit
+    // does not send the SameSite=Strict cookie on a cross-origin redirect.
+    *state.pending_login.lock().map_err(|error| error.to_string())? = Some(url);
+    window.navigate(base).map_err(|error| error.to_string())
 }
 
 fn main() {
@@ -431,44 +583,81 @@ fn main() {
             let state = Arc::new(ShellState {
                 child: Mutex::new(None),
                 port: AtomicU16::new(0),
+                pending_login: Mutex::new(None),
                 home: resolve_home(),
+                starting: AtomicBool::new(false),
                 stopping: AtomicBool::new(false),
             });
             app.manage(state.clone());
 
             let navigation_state = state.clone();
-            let window = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+            let new_window_state = state.clone();
+            WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
                 .title("MQDH")
                 .inner_size(1280.0, 860.0)
                 .min_inner_size(760.0, 560.0)
                 .center()
                 .on_navigation(move |url| {
-                    let allowed = match url.scheme() {
-                        "tauri" => true,
-                        "about" => true,
-                        "http" | "https" => {
-                            let host = url.host_str().unwrap_or_default();
-                            let port = url.port().unwrap_or(0);
-                            (host == LOOPBACK && port != 0 && port == navigation_state.port.load(Ordering::SeqCst))
-                                || host == "tauri.localhost"
-                        }
-                        _ => false,
-                    };
+                    let port = navigation_state.port.load(Ordering::SeqCst);
+                    let allowed = is_allowed_navigation(url, port);
                     if !allowed {
-                        let _ = open::that(url.as_str());
+                        if is_external_web_url(url, port) {
+                            let _ = open::that(url.as_str());
+                        }
                         log_line(&navigation_state.home, &format!("blocked navigation: {url}"));
                     }
                     allowed
                 })
+                .on_new_window(move |url, _features| {
+                    let port = new_window_state.port.load(Ordering::SeqCst);
+                    if is_external_web_url(&url, port) {
+                        let _ = open::that(url.as_str());
+                        log_line(&new_window_state.home, &format!("opened external window: {url}"));
+                    } else if url.scheme() != "about" {
+                        log_line(&new_window_state.home, &format!("blocked new window: {url}"));
+                    }
+                    NewWindowResponse::Deny
+                })
+                .on_page_load(move |window, payload| {
+                    if payload.event() != PageLoadEvent::Finished || state.stopping.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    let url = payload.url();
+                    if url.scheme() == "http"
+                        && url.host_str() == Some(LOOPBACK)
+                        && url.port() == Some(state.port.load(Ordering::SeqCst))
+                        && url.path() == "/"
+                        && url.query().is_none()
+                    {
+                        if let Some(login) = state.pending_login.lock().ok().and_then(|mut url| url.take()) {
+                            let login = serde_json::json!(login.as_str());
+                            if let Err(error) = window.eval(&format!("window.location.replace({login});")) {
+                                log_line(&state.home, &format!("startup: cannot open the local sign-in URL: {error}"));
+                            }
+                        }
+                        return;
+                    }
+                    if !(url.scheme() == "tauri" || url.host_str() == Some("tauri.localhost"))
+                        || state.starting.swap(true, Ordering::SeqCst)
+                    {
+                        return;
+                    }
+                    let handle = window.app_handle().clone();
+                    let state = state.clone();
+                    std::thread::spawn(move || {
+                        if let Err(error) = start_workbench(&handle, &window, &state) {
+                            state.stop_backend();
+                            state.port.store(0, Ordering::SeqCst);
+                            if let Ok(mut login) = state.pending_login.lock() {
+                                login.take();
+                            }
+                            log_line(&state.home, &format!("startup: {error}"));
+                            state.starting.store(false, Ordering::SeqCst);
+                            show_error(&window, &error);
+                        }
+                    });
+                })
                 .build()?;
-
-            let handle = app.handle().clone();
-            std::thread::spawn(move || {
-                if let Err(error) = start_workbench(&handle, &window, &state) {
-                    log_line(&state.home, &format!("startup: {error}"));
-                    show_error(&window, &error);
-                }
-            });
 
             Ok(())
         })
@@ -487,4 +676,61 @@ fn main() {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{extract_url, is_allowed_navigation, is_external_web_url, redact};
+    use tauri::Url;
+
+    #[test]
+    fn readiness_accepts_only_the_announced_local_login_url() {
+        assert!(extract_url("dsh web: http://127.0.0.1:1234/?token=fixture").is_some());
+        assert!(extract_url("dsh web: http://127.0.0.1:1234/").is_none());
+        assert!(extract_url("other: http://127.0.0.1:1234/?token=fixture").is_none());
+    }
+
+    #[test]
+    fn redacts_tokens_oauth_params_and_api_keys() {
+        let launch = redact("dsh web: http://127.0.0.1:4321/?token=secret123&next=/mqdh");
+        assert_eq!(launch, "dsh web: http://127.0.0.1:4321/?token=<redacted>&next=/mqdh");
+
+        let oauth = redact(
+            "opened external window: https://platform.deepseek.com/dsh/authorize?code=abc123&state=xyz789&access_token=tok1",
+        );
+        assert_eq!(
+            oauth,
+            "opened external window: https://platform.deepseek.com/dsh/authorize?code=<redacted>&state=<redacted>&access_token=<redacted>"
+        );
+
+        let key = redact("Authorization: Bearer topsecret999 key=sk-live1234567890");
+        assert_eq!(key, "Authorization: Bearer <redacted> key=<redacted>");
+
+        let bare_key = redact("rejected sk-live1234567890 in body");
+        assert_eq!(bare_key, "rejected sk-<redacted> in body");
+    }
+
+    #[test]
+    fn classifies_local_navigation_and_external_oauth_urls() {
+        let local = Url::parse("http://127.0.0.1:4321/mqdh?embedded=1#ecosystem").unwrap();
+        let wrong_port = Url::parse("http://127.0.0.1:9999/").unwrap();
+        let oauth = Url::parse("https://platform.deepseek.com/dsh/authorize?state=abc").unwrap();
+        let blank = Url::parse("about:blank").unwrap();
+        let file = Url::parse("file:///etc/passwd").unwrap();
+
+        assert!(is_allowed_navigation(&local, 4321));
+        assert!(!is_external_web_url(&local, 4321));
+
+        assert!(!is_allowed_navigation(&wrong_port, 4321));
+        assert!(is_external_web_url(&wrong_port, 4321));
+
+        assert!(!is_allowed_navigation(&oauth, 4321));
+        assert!(is_external_web_url(&oauth, 4321));
+
+        assert!(is_allowed_navigation(&blank, 4321));
+        assert!(!is_external_web_url(&blank, 4321));
+
+        assert!(!is_allowed_navigation(&file, 4321));
+        assert!(!is_external_web_url(&file, 4321));
+    }
 }

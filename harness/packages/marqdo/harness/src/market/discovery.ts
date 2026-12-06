@@ -218,10 +218,16 @@ async function giteaRepositories(
   return { repositories: filtered, warnings }
 }
 
-/** Select the installable platform archive from one release. */
-function selectAsset(release: GiteaRelease, platform: string): GiteaAsset | undefined {
-  const archives = release.assets.filter(asset => asset.name.endsWith('.tar.gz'))
-  return archives.find(asset => asset.name.includes(platform)) ?? archives.find(asset => asset.name.includes('noarch'))
+/** Select the installable platform archive (`.tar.gz` or `.zip`) from one release. */
+export function selectAsset(release: { readonly assets: readonly GiteaAsset[] }, platform: string): GiteaAsset | undefined {
+  const archives = release.assets.filter(asset => asset.name.endsWith('.tar.gz') || asset.name.endsWith('.zip'))
+  const preferZip = platform.includes('windows')
+  const preferredExt = preferZip ? '.zip' : '.tar.gz'
+  const matchesPlatform = archives.filter(asset => asset.name.includes(platform))
+  const exact = matchesPlatform.find(asset => asset.name.endsWith(preferredExt)) ?? matchesPlatform[0]
+  if (exact !== undefined) return exact
+  const matchesNoarch = archives.filter(asset => asset.name.includes('noarch'))
+  return matchesNoarch.find(asset => asset.name.endsWith(preferredExt)) ?? matchesNoarch[0]
 }
 
 /** Derive a stable display summary from a release body. */

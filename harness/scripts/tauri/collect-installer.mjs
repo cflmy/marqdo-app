@@ -21,18 +21,31 @@ const formatInfo = {
 
 const args = process.argv.slice(2)
 if (args[0] !== '--installer' || args.length < 4) {
-  throw new Error('usage: --installer <path> <format> <target>')
+  throw new Error('usage: --installer <path> <format> <target> [--signature signed|unsigned]')
 }
 const path = resolve(args[1])
 const format = args[2]
 const target = args[3]
+let signature = 'unsigned'
+for (let index = 4; index < args.length; index++) {
+  if (args[index] === '--signature') {
+    const value = args[index + 1]
+    if (value !== 'signed' && value !== 'unsigned') {
+      throw new Error(`--signature must be signed or unsigned, got: ${String(value)}`)
+    }
+    signature = value
+    index++
+    continue
+  }
+  throw new Error(`unknown argument: ${args[index]}`)
+}
 const info = formatInfo[format]
 if (info === undefined) throw new Error(`unsupported installer format: ${format}`)
 const bytes = await readFile(path)
 const sha256 = createHash('sha256').update(bytes).digest('hex')
 const size = (await stat(path)).size
 const out = resolve(process.env.MARQDO_CI_OUT ?? '.ci')
-const record = { name: basename(path), size, sha256, target, ...info, format, signature: 'unsigned' }
+const record = { name: basename(path), size, sha256, target, ...info, format, signature }
 await mkdir(join(out, 'installers'), { recursive: true })
 await writeFile(join(out, 'installers', `${format}-${target}.json`), `${JSON.stringify(record, null, 2)}\n`, { mode: 0o644 })
 await writeFile(join(out, `${basename(path)}.sha256`), `${sha256}  ${basename(path)}\n`, { mode: 0o644 })

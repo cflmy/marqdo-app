@@ -30,7 +30,7 @@ rm -rf src-tauri/resources
 # The staged runtime archive is distributed separately; dropping the install
 # tree here keeps the runner inside its disk budget before the Rust/tauri build.
 rm -rf node_modules
-if [ ! -f src-tauri/icons/icon.icns ]; then tauri icon apps/desktop/resources/icon.png --output src-tauri/icons >/dev/null; fi
+if [ ! -f src-tauri/icons/icon.icns ]; then tauri icon src-tauri/icons/icon.png --output src-tauri/icons >/dev/null; fi
 export MQDH_SOURCE_SHA="${MQDH_SOURCE_SHA:-$(git rev-parse HEAD)}"
 export DSH_CLIENT_TITLE="${DSH_CLIENT_TITLE:-Marqdo Harness}"
 export CI=true
@@ -46,7 +46,9 @@ dmg="$(find src-tauri/target/"$target"/release/bundle/dmg -maxdepth 1 -name '*.d
 test -n "$dmg"
 final="$out/mqdh-${version}-macos-aarch64.dmg"
 cp "$dmg" "$final"
-node scripts/tauri/collect-installer.mjs --installer "$final" dmg "$target"
+sig_state="unsigned"
+if [ "$signed" = "1" ]; then sig_state="signed"; fi
+node scripts/tauri/collect-installer.mjs --installer "$final" dmg "$target" --signature "$sig_state"
 # Install the app from the DMG before exercising its declared runtime.
 # Resolve /var -> /private/var on macOS so MQDH_HOME does not cross a symlink.
 smoke="$(cd "$(mktemp -d)" && pwd -P)"
@@ -68,10 +70,30 @@ if ! MQDH_HOME="$smoke_home" MQDH_TAURI_RUNTIME_ARCHIVE="$runtime_archive" "$bin
     cat "$smoke_home/logs/mqdh-desktop.log" >&2 || true
     exit 1
 fi
+# Seed user config and private knowledge, then verify overwrite upgrade & uninstall preserve MQDH_HOME.
+mkdir -p "$smoke_home/config" "$smoke_home/knowledge/sources"
+printf '{"sentinel":"preserve-macos"}\n' > "$smoke_home/config/user-sentinel.json"
+printf '# Private Note\n' > "$smoke_home/knowledge/sources/sentinel.md"
+hdiutil attach -nobrowse -readonly -mountpoint "$mount" "$final" >/dev/null
+app="$(find "$mount" -maxdepth 2 -name 'MQDH.app' | head -1)"
+test -n "$app"
+rm -rf "$installed"
+ditto "$app" "$installed"
+hdiutil detach "$mount" >/dev/null
+"$binary" --version | grep -F -- "$version"
+if ! MQDH_HOME="$smoke_home" MQDH_TAURI_RUNTIME_ARCHIVE="$runtime_archive" "$binary" --smoke; then
+    echo "--- mqdh desktop log (after overwrite upgrade) ---" >&2
+    cat "$smoke_home/logs/mqdh-desktop.log" >&2 || true
+    exit 1
+fi
+grep -Fx '{"sentinel":"preserve-macos"}' "$smoke_home/config/user-sentinel.json"
+grep -Fx '# Private Note' "$smoke_home/knowledge/sources/sentinel.md"
 if [ "$signed" = "1" ]; then
     codesign --verify --deep --strict "$installed"
     spctl --assess --type execute "$installed"
 fi
 rm -rf "$installed"
 test ! -e "$binary"
+grep -Fx '{"sentinel":"preserve-macos"}' "$smoke_home/config/user-sentinel.json"
+grep -Fx '# Private Note' "$smoke_home/knowledge/sources/sentinel.md"
 echo "build-macos: OK $final (signed=$signed)"

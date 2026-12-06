@@ -10,14 +10,20 @@
  * @module @marqdo/mqdh-harness/release/gitea
  */
 
+import { createHash } from 'node:crypto'
 import type { EgressClient } from '../network/client.ts'
 import { NetworkError } from '../network/client.ts'
+import { DEFAULT_AUTHORITY } from '../network/policy.ts'
 import type { ReleaseChannel } from './manifest.ts'
 import {
   MANIFEST_ASSET, SIGNATURE_ASSET, assetNameFor, channelForVersion, isNewerVersion,
   parseAppReleaseManifest, readAppReleaseManifest, verifyAppReleaseSignature, versionFromTag,
 } from './manifest.ts'
 import type { AppReleaseManifest, AppReleaseSignature, SignatureStatus } from './manifest.ts'
+import {
+  fetchPublicSnapshot, isReleaseWithdrawn, PUBLIC_INDEX_ORIGIN, PublicIndexError,
+} from './public-index.ts'
+import type { SnapshotRelease } from './public-index.ts'
 
 /** Owner of every trusted repository. */
 export const AUTHORITY_OWNER = 'cflmy'
@@ -176,8 +182,13 @@ function trustedPublicKey(configured?: string): string | undefined {
 
 /**
  * Discover the newest application release on one channel.
+ *
+ * Ordinary public users (`DEFAULT_AUTHORITY`) and callers supplying
+ * `publicIndexOrigin` consume the verified public `current.json` + immutable
+ * snapshot protocol; custom enterprise/local Gitea authorities keep direct
+ * Gitea API discovery.
  * @param network - shared egress client.
- * @param options - channel, optional exact version, repository and public key.
+ * @param options - channel, optional exact version, repository, public index origin and public key.
  */
 export async function discoverAppRelease(
   network: EgressClient,
@@ -186,10 +197,16 @@ export async function discoverAppRelease(
     version?: string | undefined
     repository?: string | undefined
     publicKeyPem?: string | undefined
+    publicIndexOrigin?: string | undefined
+    indexMaxAgeMs?: number | undefined
+    now?: (() => number) | undefined
   },
 ): Promise<AppReleaseCandidate> {
-  const repository = options.repository ?? APP_REPOSITORY
   const authority = network.config.releaseAuthority.replace(/\/$/, '')
+  if (options.publicIndexOrigin !== undefined || authority === DEFAULT_AUTHORITY) {
+    return await discoverAppReleaseFromPublicIndex(network, options)
+  }
+  const repository = options.repository ?? APP_REPOSITORY
   const releases = (await giteaReleases(network, repository, 'update', 30))
     .filter(release => !release.draft)
     .flatMap((release): { release: GiteaRelease; version: string }[] => {
@@ -213,6 +230,155 @@ export async function discoverAppRelease(
     }
   }
   throw lastError ?? new GiteaError('no_candidate', 'no usable application release found')
+}
+
+/** Check whether a public-index asset download URL belongs to a trusted host. */
+function isTrustedPublicDownloadUrl(url: string, publicOrigin: string): boolean {
+  if (publicOrigin === PUBLIC_INDEX_ORIGIN) {
+    return url.startsWith('https://github.com/cflmy/')
+  }
+  return url.startsWith(`${publicOrigin}/`) || url.startsWith('https://github.com/cflmy/')
+}
+
+/** Discover an application release from the verified public release index (`current.json` + immutable snapshot). */
+async function discoverAppReleaseFromPublicIndex(
+  network: EgressClient,
+  options: {
+    channel: ReleaseChannel
+    version?: string | undefined
+    repository?: string | undefined
+    publicKeyPem?: string | undefined
+    publicIndexOrigin?: string | undefined
+    indexMaxAgeMs?: number | undefined
+    now?: (() => number) | undefined
+  },
+): Promise<AppReleaseCandidate> {
+  const origin = (options.publicIndexOrigin ?? PUBLIC_INDEX_ORIGIN).replace(/\/$/, '')
+  let snapshot
+  try {
+    snapshot = (await fetchPublicSnapshot(network, {
+      purpose: 'update',
+      origin,
+      maxAgeMs: options.indexMaxAgeMs,
+      now: options.now,
+    })).snapshot
+  } catch (error) {
+    if (error instanceof PublicIndexError) throw new GiteaError(error.code, error.message, error.status)
+    throw error
+  }
+  const matching = snapshot.releases
+    .filter(release => release.component_id === 'app-harness'
+      && release.distribution_state === 'available'
+      && !isReleaseWithdrawn(release, snapshot.withdrawals)
+      && isTrustedPublicDownloadUrl(release.release_url, origin)
+      && (options.version === undefined || release.version === options.version || release.tag === options.version)
+      && (options.channel === 'beta' || channelForVersion(release.version) === 'stable'))
+    .sort((left, right) => isNewerVersion(left.version, right.version) ? -1 : isNewerVersion(right.version, left.version) ? 1 : 0)
+  if (matching.length === 0) {
+    throw new GiteaError('no_candidate', `no ${options.channel} application release${options.version ? ` ${options.version}` : ''} found in public index`)
+  }
+  const publicKey = trustedPublicKey(options.publicKeyPem)
+  let lastError: GiteaError | null = null
+  for (const release of matching.slice(0, 5)) {
+    try {
+      return await inspectPublicSnapshotRelease(network, origin, release, publicKey)
+    } catch (error) {
+      if (error instanceof GiteaError && error.code === 'no_candidate') throw error
+      lastError = error instanceof GiteaError ? error : new GiteaError('invalid_release', error instanceof Error ? error.message : String(error))
+    }
+  }
+  throw lastError ?? new GiteaError('no_candidate', 'no usable application release found in public index')
+}
+
+/** Verify one `app-harness` snapshot release record, its manifest, optional signature and archive asset. */
+async function inspectPublicSnapshotRelease(
+  network: EgressClient,
+  origin: string,
+  release: SnapshotRelease,
+  publicKeyPem: string | undefined,
+): Promise<AppReleaseCandidate> {
+  const manifestAsset = release.assets.find(asset => asset.name === MANIFEST_ASSET)
+  if (manifestAsset === undefined) {
+    throw new GiteaError('no_candidate', `public release ${release.tag} has no ${MANIFEST_ASSET}`)
+  }
+  if (!isTrustedPublicDownloadUrl(manifestAsset.download_url, origin)) {
+    throw new GiteaError('untrusted_url', `manifest asset is outside trusted public hosts: ${manifestAsset.download_url}`)
+  }
+  const manifestText = await giteaText(network, manifestAsset.download_url, 'update', 1024 * 1024)
+  const manifestActualSha = createHash('sha256').update(manifestText, 'utf8').digest('hex')
+  if (manifestActualSha !== manifestAsset.sha256.toLowerCase()) {
+    throw new GiteaError('digest_mismatch', `${MANIFEST_ASSET} SHA-256 mismatch against public snapshot`)
+  }
+  const manifest = readAppReleaseManifest(manifestText)
+  if (manifest.app.version !== release.version) {
+    throw new GiteaError('version_mismatch', `manifest version ${manifest.app.version} does not match snapshot release ${release.version}`)
+  }
+  if (channelForVersion(release.version) !== manifest.channel) {
+    throw new GiteaError('channel_mismatch', `manifest channel ${manifest.channel} does not match version ${release.version}`)
+  }
+  let detached: AppReleaseSignature | null = null
+  const sigAsset = release.assets.find(asset => asset.name === SIGNATURE_ASSET)
+  if (sigAsset !== undefined) {
+    if (!isTrustedPublicDownloadUrl(sigAsset.download_url, origin)) {
+      throw new GiteaError('untrusted_url', `signature asset is outside trusted public hosts: ${sigAsset.download_url}`)
+    }
+    const sigText = await giteaText(network, sigAsset.download_url, 'update', 64 * 1024)
+    const sigActualSha = createHash('sha256').update(sigText, 'utf8').digest('hex')
+    if (sigActualSha !== sigAsset.sha256.toLowerCase()) {
+      throw new GiteaError('digest_mismatch', `${SIGNATURE_ASSET} SHA-256 mismatch against public snapshot`)
+    }
+    let parsedSig: unknown
+    try {
+      parsedSig = JSON.parse(sigText)
+    } catch {
+      throw new GiteaError('invalid_signature', 'signature asset is not valid JSON')
+    }
+    if (typeof parsedSig !== 'object' || parsedSig === null) {
+      throw new GiteaError('invalid_signature', 'signature asset is not an object')
+    }
+    const record = parsedSig as Record<string, unknown>
+    if (record.algorithm !== 'ed25519' || typeof record.key_id !== 'string' || typeof record.value !== 'string') {
+      throw new GiteaError('invalid_signature', 'signature asset does not contain an Ed25519 signature')
+    }
+    detached = { algorithm: 'ed25519', key_id: record.key_id, value: record.value }
+  }
+  const signature = verifyAppReleaseSignature(manifest, publicKeyPem, detached)
+  const expectedSha = manifest.asset.sha256.toLowerCase()
+  const archive = release.assets.find(asset => asset.name === manifest.asset.name)
+    ?? release.assets.find(asset => (
+      asset.sha256.toLowerCase() === expectedSha
+      && asset.target === manifest.asset.target
+      && (asset.kind === 'archive' || asset.kind === 'runtime-dependency')
+    ))
+  if (archive === undefined) {
+    throw new GiteaError('no_candidate', `public release ${release.tag} has no asset matching ${manifest.asset.name}`)
+  }
+  if (!isTrustedPublicDownloadUrl(archive.download_url, origin)) {
+    throw new GiteaError('untrusted_url', `archive asset is outside trusted public hosts: ${archive.download_url}`)
+  }
+  if (archive.sha256.toLowerCase() !== expectedSha) {
+    throw new GiteaError('digest_mismatch', `snapshot asset SHA-256 does not match manifest for ${archive.name}`)
+  }
+  if (archive.size !== manifest.asset.size) {
+    throw new GiteaError('size_mismatch', `asset size ${archive.size} does not match manifest ${manifest.asset.size}`)
+  }
+  return {
+    repository: 'cflmy/marqdo-app',
+    tag: release.tag,
+    version: release.version,
+    channel: manifest.channel,
+    manifest,
+    signature,
+    asset: {
+      name: archive.name,
+      url: archive.download_url,
+      size: manifest.asset.size,
+      sha256: expectedSha,
+    },
+    manifest_url: manifestAsset.download_url,
+    browser_url: release.release_url,
+    notes: null,
+  }
 }
 
 /** Read and verify one release's manifest and asset. */

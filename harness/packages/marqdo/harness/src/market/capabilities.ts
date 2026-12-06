@@ -21,10 +21,13 @@ import { copyTree, digestBytes, digestFile, isDirectory, isWithin, readJson, rea
 import type { MdhLayout } from '../core/home.ts'
 import { withLock } from '../core/lock.ts'
 import { runProcess, type RunResult } from '../core/process.ts'
-import { extractTarGz } from '../core/tar.ts'
+import { extractArchive } from '../core/tar.ts'
 import type { EgressClient } from '../network/client.ts'
 import type { MarqdoCli } from '../execution/cli.ts'
-import { compareVersions, emptyCapabilityIndex, entryKey, parseCapabilityIndex, safeSegment, scopeMatches } from './contract.ts'
+import {
+  compareVersions, emptyCapabilityIndex, entryKey, parseCapabilityIndex, safeSegment,
+  scopeMatches, verifyMarketSignature,
+} from './contract.ts'
 import type {
   CapabilityAudit, CapabilityImport, CapabilityIndex, CapabilityRecord, CapabilityScope,
   CapabilityVersion, MarketEntry, MarketIndex, MarketManifest,
@@ -538,7 +541,10 @@ export class CapabilityStore {
    * @param options - explicit build consent.
    * @returns the installed capability and activation state.
    */
-  async install(key: string, options: { allowBuild?: boolean | undefined } = {}): Promise<InstallOutcome> {
+  async install(
+    key: string,
+    options: { allowBuild?: boolean | undefined; publicKeyPem?: string | undefined } = {},
+  ): Promise<InstallOutcome> {
     return await withLock(join(this.#layout.capabilities, 'operation.lock'), async () => {
       const entry = await this.#market.entry(key)
       if (entry === undefined) throw new MarketError(MARKET_ERROR.entryUnknown, `unknown market entry: ${key}`)
@@ -604,9 +610,13 @@ export class CapabilityStore {
         if (received.sha256 !== entry.asset.sha256) {
           throw new MarketError(MARKET_ERROR.digestMismatch, `downloaded digest does not match ${entry.asset.name}`)
         }
+        const verifiedSignature = verifyMarketSignature(received.sha256, entry.signature, options.publicKeyPem)
+        if (verifiedSignature.status === 'invalid') {
+          throw new MarketError(MARKET_ERROR.signatureInvalid, `signature verification failed for ${entry.asset.name}`)
+        }
         const tree = join(staging, 'tree')
         await mkdir(tree, { recursive: true, mode: 0o700 })
-        await extractTarGz(await readFile(archive), tree)
+        await extractArchive(await readFile(archive), entry.asset.name, tree)
         const root = await locateRoot(tree)
         const relativePath = `${safeSegment(entry.source_id)}-${entry.kind}-${safeSegment(entry.id)}/${safeSegment(entry.version)}-${entry.asset.sha256.slice(0, 12)}`
         const target = join(this.#layout.capabilityStore, relativePath)
@@ -638,7 +648,7 @@ export class CapabilityStore {
           installed_at: new Date().toISOString(),
           path: relativePath,
           manifest: entry.manifest,
-          signature: entry.signature,
+          signature: verifiedSignature,
           build_executed: buildExecuted,
           tool_registered: false,
         }

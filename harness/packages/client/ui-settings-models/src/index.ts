@@ -9,6 +9,7 @@ export type Config = ModelsConfig
 /** Credential-onboarding choice synced to the browser. */
 export const Config = z.object({
   credentialOnboarding: z.boolean().default(true).volatile(),
+  welcomeNotice: z.boolean().default(true).volatile(),
 })
 
 /**

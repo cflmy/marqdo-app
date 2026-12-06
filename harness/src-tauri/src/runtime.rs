@@ -1,10 +1,29 @@
 use sha2::{Digest, Sha256};
 use std::fs;
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use super::{log_line, VERSION};
+
+pub(super) enum StartupStatus {
+    Stage(&'static str),
+    Download { label: &'static str, received: u64, total: Option<u64> },
+}
+
+#[derive(serde::Deserialize)]
+struct BootstrapProgress {
+    phase: String,
+    transfer: Option<BootstrapTransfer>,
+    error: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct BootstrapTransfer {
+    received: u64,
+    total: Option<u64>,
+}
 
 /// The build embeds exactly one dependency for the installer’s platform.
 #[derive(serde::Deserialize)]
@@ -16,8 +35,9 @@ pub(super) struct RuntimeDependency {
 
 impl RuntimeDependency {
     pub(super) fn parse(value: &str) -> Result<Self, String> {
-        let dependency: Self = serde_json::from_str(value)
+        let mut dependency: Self = serde_json::from_str(value)
             .map_err(|error| format!("invalid MQDH runtime descriptor: {error}"))?;
+        dependency.sha256 = dependency.sha256.trim().to_ascii_lowercase();
         if dependency.sha256.len() != 64
             || !dependency
                 .sha256
@@ -63,7 +83,11 @@ fn verify_runtime_archive(path: &Path, dependency: &RuntimeDependency) -> Result
     Ok(())
 }
 
-fn download_runtime(dependency: &RuntimeDependency, path: &Path) -> Result<(), String> {
+fn download_runtime(
+    dependency: &RuntimeDependency,
+    path: &Path,
+    on_status: &dyn Fn(StartupStatus),
+) -> Result<(), String> {
     let executable = if cfg!(windows) { "curl.exe" } else { "curl" };
     let mut cmd = Command::new(executable);
     cmd.args([
@@ -96,20 +120,48 @@ fn download_runtime(dependency: &RuntimeDependency, path: &Path) -> Result<(), S
         .arg("--output")
         .arg(path)
         .arg(&dependency.url)
-        .stdin(Stdio::null());
+        .stdin(Stdio::null())
+        .stderr(Stdio::piped());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x08000000);
     }
-    let status = cmd
-        .status()
+    let report = |received| on_status(StartupStatus::Download {
+        label: "正在从官方发行源下载 MQDH 运行依赖…",
+        received,
+        total: Some(dependency.bytes),
+    });
+    report(0);
+    let mut child = cmd
+        .spawn()
         .map_err(|error| format!("cannot start MQDH dependency download: {error}"))?;
-    if status.success() {
+    let mut previous = 0;
+    loop {
+        let received = fs::metadata(path).map_or(0, |metadata| metadata.len());
+        if received != previous {
+            previous = received;
+            report(received);
+        }
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => std::thread::sleep(Duration::from_millis(250)),
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("cannot monitor MQDH dependency download: {error}"));
+            }
+        }
+    }
+    let output = child.wait_with_output()
+        .map_err(|error| format!("cannot read MQDH dependency download result: {error}"))?;
+    if output.status.success() {
         Ok(())
     } else {
         Err(format!(
-            "MQDH dependency download failed: {status}. Check your network and start MQDH again."
+            "MQDH dependency download failed: {}. {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
         ))
     }
 }
@@ -121,12 +173,13 @@ fn installed_runtime(tree: &Path) -> Option<PathBuf> {
     (tree.join("scripts/mqdh.mjs").is_file() && node.is_file()).then_some(node)
 }
 
-/// Extract next to the final directory and activate only after bootstrap.
+/// Verify and extract the application dependency before activating the tree.
 pub(super) fn ensure_runtime(
     archive: Option<&Path>,
     dependency: Option<&RuntimeDependency>,
     home: &Path,
-    on_status: &dyn Fn(&str),
+    require_bootstrap: bool,
+    on_status: &dyn Fn(StartupStatus),
 ) -> Result<(PathBuf, PathBuf), String> {
     let root = home.join("runtime");
     let identity = dependency
@@ -135,10 +188,12 @@ pub(super) fn ensure_runtime(
     let tree = root.join(format!("mqdh-{identity}"));
     if tree.join(".complete").is_file() {
         if let Some(node) = installed_runtime(&tree) {
-            on_status("已命中本地校验通过的 MQDH 运行环境，正在启动工作台…");
+            if require_bootstrap && dependency.is_some() {
+                bootstrap_marqdo(&node, &tree, home, on_status)?;
+            }
+            on_status(StartupStatus::Stage("正在启动本地工作台…"));
             return Ok((tree, node));
         }
-        return Err("installed MQDH runtime is incomplete".to_string());
     }
     fs::create_dir_all(&root)
         .map_err(|error| format!("cannot create runtime directory: {error}"))?;
@@ -151,7 +206,18 @@ pub(super) fn ensure_runtime(
         .map_err(|error| format!("cannot create staging directory: {error}"))?;
     let result = install_runtime(archive, dependency, home, &temporary, &tree, on_status);
     let _ = fs::remove_dir_all(&temporary);
-    result
+    let node = result?;
+    if dependency.is_some() {
+        if let Err(error) = bootstrap_marqdo(&node, &tree, home, on_status) {
+            log_line(home, &format!("runtime: {error}"));
+            if require_bootstrap {
+                return Err(error);
+            }
+            on_status(StartupStatus::Stage("Marqdo 依赖暂未就绪，可进入工作台后重试。"));
+        }
+    }
+    log_line(home, "runtime: ready");
+    Ok((tree, node))
 }
 
 fn install_runtime(
@@ -160,26 +226,25 @@ fn install_runtime(
     home: &Path,
     temporary: &Path,
     tree: &Path,
-    on_status: &dyn Fn(&str),
-) -> Result<(PathBuf, PathBuf), String> {
+    on_status: &dyn Fn(StartupStatus),
+) -> Result<PathBuf, String> {
     let download = temporary.join("runtime.tar.gz");
     let archive = match archive {
         Some(path) => path,
         None => {
             let descriptor = dependency.ok_or("missing MQDH runtime descriptor")?;
-            on_status("正在从官方发行源下载 MQDH 运行依赖…");
             log_line(home, "runtime: downloading the declared MQDH dependency");
-            download_runtime(descriptor, &download)?;
+            download_runtime(descriptor, &download, on_status)?;
             &download
         }
     };
     if let Some(descriptor) = dependency {
-        on_status("正在校验 MQDH 运行依赖的体积与 SHA-256 摘要…");
+        on_status(StartupStatus::Stage("正在校验 MQDH 运行依赖的大小与 SHA-256 摘要…"));
         verify_runtime_archive(archive, descriptor)?;
     }
     let extract = temporary.join("tree");
     fs::create_dir(&extract).map_err(|error| error.to_string())?;
-    on_status("正在解压已校验的 MQDH 运行环境…");
+    on_status(StartupStatus::Stage("正在解压 MQDH 运行环境…"));
     log_line(home, "runtime: extracting the verified MQDH dependency");
     let mut tar_cmd = Command::new("tar");
     tar_cmd
@@ -218,49 +283,78 @@ fn install_runtime(
             let _ = fs::set_permissions(&node, permissions);
         }
     }
-    if dependency.is_some() {
-        on_status("正在下载并校验 Marqdo CLI、Worker 与标准库 Bundle…");
-        log_line(
-            home,
-            "runtime: installing Marqdo CLI, worker and Std Bundle",
-        );
-        let mut command = Command::new(node);
-        command
-            .arg(source.join("scripts/mqdh.mjs"))
-            .arg("bootstrap")
-            .arg("--channel")
-            .arg(if VERSION.contains('-') {
-                "beta"
-            } else {
-                "stable"
-            })
-            .current_dir(&source)
-            .env("MQDH_HOME", home)
-            .stdin(Stdio::null());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            command.creation_flags(0x08000000);
-        }
-        let status = command
-            .status()
-            .map_err(|error| format!("cannot install Marqdo runtime: {error}"))?;
-        if !status.success() {
-            return Err(format!(
-                "Marqdo dependency installation failed: {status}. Start MQDH again to retry."
-            ));
-        }
-    }
     fs::write(source.join(".complete"), b"ok\n").map_err(|error| error.to_string())?;
+    if tree.exists() && (!tree.join(".complete").is_file() || installed_runtime(tree).is_none()) {
+        fs::rename(tree, temporary.join("incomplete"))
+            .map_err(|error| format!("cannot move incomplete MQDH runtime: {error}"))?;
+    }
     if let Err(error) = fs::rename(&source, tree) {
         if !tree.join(".complete").is_file() {
             return Err(format!("cannot activate MQDH runtime: {error}"));
         }
     }
-    let node = installed_runtime(tree).ok_or("activated MQDH runtime is incomplete")?;
-    on_status("依赖已就绪，正在启动 MQDH 本地工作台…");
-    log_line(home, "runtime: ready");
-    Ok((tree.to_path_buf(), node))
+    installed_runtime(tree).ok_or_else(|| "activated MQDH runtime is incomplete".to_string())
+}
+
+fn bootstrap_marqdo(
+    node: &Path,
+    tree: &Path,
+    home: &Path,
+    on_status: &dyn Fn(StartupStatus),
+) -> Result<(), String> {
+    on_status(StartupStatus::Stage("正在准备 Marqdo CLI、Worker 与标准库…"));
+    let mut command = Command::new(node);
+    command
+        .arg(tree.join("scripts/mqdh.mjs"))
+        .arg("bootstrap")
+        .arg("--json")
+        .arg("--channel")
+        .arg(if VERSION.contains('-') { "beta" } else { "stable" })
+        .current_dir(tree)
+        .env("MQDH_HOME", home)
+        .env("MQDH_BOOTSTRAP_PROGRESS", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000);
+    }
+    let mut child = command.spawn()
+        .map_err(|error| format!("cannot run Marqdo bootstrap: {error}"))?;
+    if let Some(stderr) = child.stderr.take() {
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            match serde_json::from_str::<BootstrapProgress>(&line) {
+                Ok(progress) => {
+                    if let Some(error) = progress.error {
+                        log_line(home, &format!("bootstrap: {}: {error}", progress.phase));
+                    }
+                    if let Some(transfer) = progress.transfer {
+                        on_status(StartupStatus::Download {
+                            label: "正在下载 Marqdo 运行时制品…",
+                            received: transfer.received,
+                            total: transfer.total,
+                        });
+                    } else {
+                        on_status(StartupStatus::Stage(match progress.phase.as_str() {
+                            "install" => "正在校验并安装 Marqdo 运行时…",
+                            "tools" => "正在准备默认工具…",
+                            "smoke" => "正在检查 Marqdo 运行环境…",
+                            _ => "正在准备 Marqdo CLI、Worker 与标准库…",
+                        }));
+                    }
+                }
+                Err(_) => log_line(home, &format!("bootstrap: {line}")),
+            }
+        }
+    }
+    let status = child.wait().map_err(|error| format!("cannot wait for Marqdo bootstrap: {error}"))?;
+    if !status.success() {
+        return Err(format!("Marqdo bootstrap failed: {status}"));
+    }
+    on_status(StartupStatus::Stage("正在启动本地工作台…"));
+    Ok(())
 }
 
 #[cfg(test)]
@@ -314,7 +408,7 @@ mod tests {
             sha256: "b".repeat(64),
             bytes: 17,
         };
-        let err = ensure_runtime(Some(&archive), Some(&dep), &home, &|_| {}).unwrap_err();
+        let err = ensure_runtime(Some(&archive), Some(&dep), &home, true, &|_| {}).unwrap_err();
         assert!(err.contains("SHA-256 mismatch"), "unexpected error: {err}");
         assert!(!home.join("runtime").join(format!("mqdh-{}", dep.sha256)).exists());
         assert_eq!(fs::read(home.join("knowledge/note.md")).unwrap(), b"keep-me");
@@ -338,9 +432,84 @@ mod tests {
             sha256: digest,
             bytes: 100,
         };
-        let (resolved_tree, resolved_node) = ensure_runtime(None, Some(&dep), &home, &|_| {}).unwrap();
+        let (resolved_tree, resolved_node) = ensure_runtime(None, Some(&dep), &home, false, &|_| {}).unwrap();
         assert_eq!(resolved_tree, tree);
         assert_eq!(resolved_node, node);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_normalizes_uppercase_sha256_and_verify_rejects_size_mismatch() {
+        let upper = format!(
+            r#"{{"url":"https://github.com/cflmy/marqdo-app/releases/download/mqdh-v3.1.0-beta.2/mqdh-runtime.tar.gz","sha256":"{}","bytes":5}}"#,
+            "A".repeat(64)
+        );
+        let parsed = RuntimeDependency::parse(&upper).unwrap();
+        assert_eq!(parsed.sha256, "a".repeat(64));
+
+        let dir = temp_dir("size");
+        let archive = dir.join("small.tar.gz");
+        fs::write(&archive, b"123").unwrap();
+        let err = verify_runtime_archive(&archive, &parsed).unwrap_err();
+        assert!(err.contains("size mismatch"), "unexpected error: {err}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn runtime_archive(dir: &Path, node_contents: &[u8]) -> PathBuf {
+        let source = dir.join("source");
+        fs::create_dir_all(source.join("runtime")).unwrap();
+        fs::create_dir_all(source.join("scripts")).unwrap();
+        fs::write(source.join("scripts/mqdh.mjs"), b"// fixture").unwrap();
+        fs::write(source.join("runtime").join(if cfg!(windows) { "node.exe" } else { "node" }), node_contents)
+            .unwrap();
+        let archive = dir.join("runtime.tar");
+        let status = Command::new("tar")
+            .args(["-cf"])
+            .arg(&archive)
+            .arg("-C")
+            .arg(dir)
+            .arg("source")
+            .status()
+            .expect("create tar archive");
+        assert!(status.success());
+        archive
+    }
+
+    #[test]
+    fn ensure_runtime_replaces_incomplete_cache_without_touching_user_data() {
+        let dir = temp_dir("recover");
+        let home = dir.join("home");
+        let incomplete = home.join("runtime/mqdh-legacy");
+        fs::create_dir_all(&incomplete).unwrap();
+        fs::write(incomplete.join(".complete"), b"ok\n").unwrap();
+        fs::write(home.join("user-note.md"), b"keep-me").unwrap();
+        let archive = runtime_archive(&dir, b"replacement");
+
+        let (tree, node) = ensure_runtime(Some(&archive), None, &home, false, &|_| {}).unwrap();
+        assert_eq!(tree, incomplete);
+        assert_eq!(fs::read(node).unwrap(), b"replacement");
+        assert_eq!(fs::read(home.join("user-note.md")).unwrap(), b"keep-me");
+        assert_eq!(fs::read_dir(home.join("runtime")).unwrap().count(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_marqdo_bootstrap_allows_the_workbench_but_fails_release_smoke() {
+        let dir = temp_dir("bootstrap-failure");
+        let home = dir.join("home");
+        let archive = runtime_archive(&dir, b"#!/bin/sh\nexit 9\n");
+        let bytes = fs::read(&archive).unwrap();
+        let dependency = RuntimeDependency {
+            url: "https://github.com/cflmy/marqdo-app/releases/download/test/runtime.tar.gz".to_string(),
+            sha256: Sha256::digest(&bytes).iter().map(|byte| format!("{byte:02x}")).collect(),
+            bytes: bytes.len() as u64,
+        };
+
+        let (tree, _) = ensure_runtime(Some(&archive), Some(&dependency), &home, false, &|_| {}).unwrap();
+        assert!(tree.join(".complete").is_file());
+        let error = ensure_runtime(Some(&archive), Some(&dependency), &home, true, &|_| {}).unwrap_err();
+        assert!(error.contains("Marqdo bootstrap failed"), "{error}");
         let _ = fs::remove_dir_all(&dir);
     }
 }

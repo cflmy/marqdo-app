@@ -245,3 +245,93 @@ test('an incompatible platform is rejected before any download', async () => {
     server.stop()
   }
 })
+
+test('notifications deduplicate, scheduler avoids duplicates, and reconcile preserves historical assets (E09)', async () => {
+  const productVersion = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8')).version as string
+  const nextMajor = Number(productVersion.split('.')[0]) + 1
+  const vPrev = `${nextMajor}.0.0`
+  const vNext = `${nextMajor + 1}.0.0`
+  const target = (await detectPlatform()).target
+  const root = await mkdtemp(join(tmpdir(), 'mqdh-release-e09-'))
+  const relPrev = await buildRelease({ root, version: vPrev, target })
+  const relNext = await buildRelease({ root, version: vNext, target })
+  const server = await startReleaseServer([
+    { tag: `mqdh-v${vPrev}`, archive: relPrev.archive, manifest: relPrev.manifest, signature: relPrev.signature, size: relPrev.size },
+    { tag: `mqdh-v${vNext}`, archive: relNext.archive, manifest: relNext.manifest, signature: relNext.signature, size: relNext.size },
+  ])
+  const { updater, installRoot } = await makeUpdater(server.authority)
+  try {
+    // Boundary: acknowledging with no active notification rejects cleanly.
+    await assert.rejects(
+      updater.acknowledgeNotification({ status: 'dismissed' }),
+      (error: unknown) => error instanceof UpdateError && error.code === 'update.no_notification',
+    )
+    assert.throws(
+      () => updater.startSchedule({ intervalMs: 0 }),
+      (error: unknown) => error instanceof UpdateError && error.code === 'update.invalid_interval',
+    )
+
+    // Periodic scheduler fires onNotify once per unique pending notification id.
+    const notifiedIds: string[] = []
+    const stop = updater.startSchedule({
+      intervalMs: 30,
+      runImmediately: true,
+      onNotify: (state) => {
+        if (state.notification !== null) notifiedIds.push(state.notification.id)
+      },
+    })
+    await new Promise(resolve => setTimeout(resolve, 140))
+    stop()
+    stop()
+    assert.equal(notifiedIds.length, 1)
+
+    const afterCheck = await updater.state()
+    assert.equal(afterCheck.notification?.status, 'pending')
+    assert.equal(afterCheck.notification?.version, vNext)
+    const notifId = afterCheck.notification?.id ?? ''
+    const firstSeenAt = afterCheck.notification?.first_seen_at
+
+    // Boundary: mismatched notification id rejects cleanly.
+    await assert.rejects(
+      updater.acknowledgeNotification({ status: 'dismissed', id: 'wrong-id' }),
+      (error: unknown) => error instanceof UpdateError && error.code === 'update.notification_mismatch',
+    )
+
+    // Dismissing persists across subsequent checks for the same version+digest.
+    const dismissed = await updater.acknowledgeNotification({ status: 'dismissed', id: notifId })
+    assert.equal(dismissed.notification?.status, 'dismissed')
+    assert.ok(dismissed.notification?.dismissed_at !== null)
+
+    const rechecked = await updater.check({ force: true })
+    assert.equal(rechecked.notification?.id, notifId)
+    assert.equal(rechecked.notification?.status, 'dismissed')
+    assert.equal(rechecked.notification?.first_seen_at, firstSeenAt)
+
+    // Installing vPrev then vNext preserves both historical version trees on disk.
+    const firstInstall = await updater.install({ confirm: true, version: vPrev })
+    const secondInstall = await updater.install({ confirm: true, version: vNext })
+    assert.equal(secondInstall.reconciliation?.duplicate_install_skipped, false)
+    assert.equal(secondInstall.notification?.status, 'installed')
+    assert.equal(secondInstall.reconciliation?.preserved_versions.length, 2)
+    assert.ok(firstInstall.current?.install_id !== null)
+    assert.ok(secondInstall.reconciliation?.preserved_versions.includes(firstInstall.current?.install_id ?? ''))
+    assert.ok(secondInstall.reconciliation?.preserved_versions.includes(secondInstall.current?.install_id ?? ''))
+
+    // Re-installing the already-active verified version deduplicates without deleting history.
+    const dedupInstall = await updater.install({ confirm: true, version: vNext })
+    assert.equal(dedupInstall.reconciliation?.duplicate_install_skipped, true)
+    assert.equal(dedupInstall.reconciliation?.preserved_versions.length, 2)
+
+    // Reconcile reports preserved historical versions and detects dangling records honestly.
+    const reconciled = await updater.reconcile()
+    assert.equal(reconciled.reconciliation?.current_install_id, secondInstall.current?.install_id ?? null)
+    assert.equal(reconciled.reconciliation?.previous_install_id, firstInstall.current?.install_id ?? null)
+    assert.deepEqual(reconciled.reconciliation?.dangling_records, [])
+    assert.equal(reconciled.reconciliation?.preserved_versions.length, 2)
+    // Verify historical files are physically intact on disk.
+    const prevDir = join(installRoot, 'versions', firstInstall.current?.install_id ?? 'missing', 'SOURCE_SHA')
+    assert.equal(await readFile(prevDir, 'utf8'), `${SOURCE}\n`)
+  } finally {
+    server.stop()
+  }
+})

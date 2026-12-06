@@ -34,13 +34,25 @@ export function apply(ctx: Context): void {
   const t = ctx.locale.bind(NS)
   ctx.effect(() => {
     const icons = Array.from(document.querySelectorAll<HTMLLinkElement>('link[rel="icon"]'))
-    const previous = icons.map(icon => icon.getAttribute('href'))
-    icons.forEach((icon) => { icon.setAttribute('href', BRAND_ICON) })
+    const attributes = ['href', 'type'] as const
+    const previous = icons.map(icon => attributes.map(attribute => icon.getAttribute(attribute)))
+    const refresh = (): void => {
+      const href = BRAND_ICON[ctx.theme.getTheme().active.colorScheme]
+      for (const icon of icons) {
+        icon.setAttribute('href', href)
+        icon.setAttribute('type', 'image/png')
+      }
+    }
+    refresh()
+    const unsubscribe = ctx.on('theme/change', refresh)
     return () => {
+      unsubscribe()
       icons.forEach((icon, index) => {
-        const href = previous[index]
-        if (href === null || href === undefined) icon.removeAttribute('href')
-        else icon.setAttribute('href', href)
+        attributes.forEach((attribute, i) => {
+          const value = previous[index]?.[i]
+          if (value === null || value === undefined) icon.removeAttribute(attribute)
+          else icon.setAttribute(attribute, value)
+        })
       })
     }
   }, 'mqdh: favicon')

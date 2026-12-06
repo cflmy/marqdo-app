@@ -25,6 +25,7 @@ import { NetworkError } from '../network/client.ts'
 import { detectPlatform } from '../platform/detect.ts'
 import { discoverAppRelease, GiteaError } from '../release/gitea.ts'
 import type { AppReleaseCandidate } from '../release/gitea.ts'
+import { PublicIndexError } from '../release/public-index.ts'
 import { checkCompatibility, compareVersions } from '../release/manifest.ts'
 import type { ReleaseChannel } from '../release/manifest.ts'
 import { APP_VERSION } from '../version.ts'
@@ -58,6 +59,28 @@ export interface UpdateCandidate {
   readonly release_url: string
 }
 
+/** Deduplicated update notification persisted across checks. */
+export interface UpdateNotification {
+  readonly id: string
+  readonly version: string
+  readonly tag: string
+  readonly asset_sha256: string
+  readonly status: 'pending' | 'seen' | 'dismissed' | 'installed'
+  readonly first_seen_at: string
+  readonly last_seen_at: string
+  readonly dismissed_at: string | null
+}
+
+/** Reconciliation summary between persisted update state and preserved install assets. */
+export interface UpdateReconciliation {
+  readonly reconciled_at: string
+  readonly current_install_id: string | null
+  readonly previous_install_id: string | null
+  readonly preserved_versions: readonly string[]
+  readonly duplicate_install_skipped: boolean
+  readonly dangling_records: readonly string[]
+}
+
 /** Persisted update state. */
 export interface UpdateState {
   readonly schema: typeof UPDATE_STATE_SCHEMA
@@ -74,6 +97,8 @@ export interface UpdateState {
     readonly activated_at: string
     readonly source_sha: string
   }[]
+  readonly notification: UpdateNotification | null
+  readonly reconciliation: UpdateReconciliation | null
 }
 
 /** Active version pointer. */
@@ -107,6 +132,12 @@ export interface AppUpdaterOptions {
   readonly publicKeyPem?: string | undefined
   readonly runningVersion?: string | undefined
   readonly checkIntervalMs?: number | undefined
+  /** Optional public release index origin override (defaults to marqdo.com). */
+  readonly publicIndexOrigin?: string | undefined
+  /** Optional maximum accepted age of a public snapshot in milliseconds. */
+  readonly indexMaxAgeMs?: number | undefined
+  /** Optional clock override for deterministic index freshness tests. */
+  readonly now?: (() => number) | undefined
   /** Current Marqdo CLI version, used for compatibility evaluation. */
   readonly cliVersion?: () => Promise<string | null>
 }
@@ -123,6 +154,43 @@ function emptyUpdateState(): UpdateState {
     update_available: false,
     last_error: null,
     installed: [],
+    notification: null,
+    reconciliation: null,
+  }
+}
+
+/** Compute the stable deduplication identifier for one candidate release. */
+function notificationIdOf(candidate: Pick<UpdateCandidate, 'version' | 'asset'>): string {
+  return `${candidate.version}:${candidate.asset.sha256}`
+}
+
+/** Reconcile the notification state after one release check. */
+function nextNotification(
+  previous: UpdateNotification | null,
+  latest: UpdateCandidate | null,
+  updateAvailable: boolean,
+  nowIso: string,
+): UpdateNotification | null {
+  if (latest === null) return previous
+  const id = notificationIdOf(latest)
+  if (!updateAvailable) {
+    if (previous !== null && previous.id === id) {
+      return { ...previous, status: 'installed', last_seen_at: nowIso }
+    }
+    return previous
+  }
+  if (previous !== null && previous.id === id) {
+    return { ...previous, last_seen_at: nowIso }
+  }
+  return {
+    id,
+    version: latest.version,
+    tag: latest.tag,
+    asset_sha256: latest.asset.sha256,
+    status: 'pending',
+    first_seen_at: nowIso,
+    last_seen_at: nowIso,
+    dismissed_at: null,
   }
 }
 
@@ -152,6 +220,9 @@ export class AppUpdater {
   readonly #publicKeyPem: string | undefined
   readonly #runningVersion: string
   readonly #checkIntervalMs: number
+  readonly #publicIndexOrigin: string | undefined
+  readonly #indexMaxAgeMs: number | undefined
+  readonly #now: (() => number) | undefined
   readonly #cliVersion: () => Promise<string | null>
 
   constructor(options: AppUpdaterOptions) {
@@ -161,6 +232,9 @@ export class AppUpdater {
     this.#publicKeyPem = options.publicKeyPem
     this.#runningVersion = options.runningVersion ?? APP_VERSION
     this.#checkIntervalMs = options.checkIntervalMs ?? DEFAULT_CHECK_INTERVAL_MS
+    this.#publicIndexOrigin = options.publicIndexOrigin
+    this.#indexMaxAgeMs = options.indexMaxAgeMs
+    this.#now = options.now
     this.#cliVersion = options.cliVersion ?? (async () => null)
   }
 
@@ -181,7 +255,13 @@ export class AppUpdater {
   async state(): Promise<UpdateState> {
     const raw = await readJson<Partial<UpdateState>>(join(this.#layout.config, 'update.json'))
     if (raw === undefined || raw.schema !== UPDATE_STATE_SCHEMA || raw.schema_version !== 1) return emptyUpdateState()
-    return raw as UpdateState
+    return {
+      ...emptyUpdateState(),
+      ...raw,
+      installed: Array.isArray(raw.installed) ? raw.installed : [],
+      notification: raw.notification ?? null,
+      reconciliation: raw.reconciliation ?? null,
+    }
   }
 
   /** Persist update state. */
@@ -209,6 +289,9 @@ export class AppUpdater {
       const candidate = await discoverAppRelease(this.#network, {
         channel,
         ...(this.#publicKeyPem === undefined ? {} : { publicKeyPem: this.#publicKeyPem }),
+        ...(this.#publicIndexOrigin === undefined ? {} : { publicIndexOrigin: this.#publicIndexOrigin }),
+        ...(this.#indexMaxAgeMs === undefined ? {} : { indexMaxAgeMs: this.#indexMaxAgeMs }),
+        ...(this.#now === undefined ? {} : { now: this.#now }),
       })
       const verdict = checkCompatibility(candidate.manifest, {
         target: platform.target,
@@ -217,10 +300,11 @@ export class AppUpdater {
         cliVersion: await this.#cliVersion(),
       })
       if (!verdict.compatible) {
+        const nowIso = new Date().toISOString()
         const state: UpdateState = {
           ...previous,
           channel,
-          checked_at: new Date().toISOString(),
+          checked_at: nowIso,
           current: { version: currentVersion, install_id: pointer?.install_id ?? null },
           latest: candidateOf(candidate),
           update_available: false,
@@ -229,14 +313,18 @@ export class AppUpdater {
         await this.#persist(state)
         return state
       }
+      const nowIso = new Date().toISOString()
+      const projected = candidateOf(candidate)
+      const updateAvailable = compareVersions(candidate.version, currentVersion) > 0
       const state: UpdateState = {
         ...previous,
         channel,
-        checked_at: new Date().toISOString(),
+        checked_at: nowIso,
         current: { version: currentVersion, install_id: pointer?.install_id ?? null },
-        latest: candidateOf(candidate),
-        update_available: compareVersions(candidate.version, currentVersion) > 0,
+        latest: projected,
+        update_available: updateAvailable,
         last_error: null,
+        notification: nextNotification(previous.notification, projected, updateAvailable, nowIso),
       }
       await this.#persist(state)
       return state
@@ -276,6 +364,9 @@ export class AppUpdater {
           channel,
           ...(options.version === undefined ? {} : { version: options.version }),
           ...(this.#publicKeyPem === undefined ? {} : { publicKeyPem: this.#publicKeyPem }),
+          ...(this.#publicIndexOrigin === undefined ? {} : { publicIndexOrigin: this.#publicIndexOrigin }),
+          ...(this.#indexMaxAgeMs === undefined ? {} : { indexMaxAgeMs: this.#indexMaxAgeMs }),
+          ...(this.#now === undefined ? {} : { now: this.#now }),
         })
       } catch (error) {
         throw mapUpdateError(error)
@@ -290,6 +381,77 @@ export class AppUpdater {
       const layout = this.installLayout
       await mkdir(layout.staging, { recursive: true, mode: 0o700 })
       await mkdir(layout.versions, { recursive: true, mode: 0o700 })
+      const installId = `${candidate.version}-${candidate.asset.sha256.slice(0, 12)}`
+      if (!isSafeVersionId(installId)) throw new UpdateError('update.invalid_version', 'install id is not path-safe')
+      const target = join(layout.versions, installId)
+      const existing = await stat(target).catch(() => undefined)
+      const pointer = await this.current()
+      const projected = candidateOf(candidate)
+      if (existing !== undefined && !existing.isDirectory()) {
+        throw new UpdateError('update.target_conflict', `install target is not a directory: ${target}`)
+      }
+      let duplicateSkipped = false
+      if (existing !== undefined) {
+        // Deduplicate installation: if the verified version tree is already
+        // preserved on disk, reuse it without re-downloading or deleting history.
+        let verifiedExisting = false
+        try {
+          await this.#verifyTree(target, candidate)
+          verifiedExisting = true
+        } catch {
+          verifiedExisting = false
+        }
+        if (verifiedExisting) {
+          duplicateSkipped = true
+          const nowIso = new Date().toISOString()
+          if (pointer?.install_id !== installId) {
+            await this.#smoke(target, candidate.version)
+            const next: AppCurrentPointer = {
+              schema: APP_CURRENT_SCHEMA,
+              schema_version: 1,
+              version: candidate.version,
+              install_id: installId,
+              source_sha: candidate.manifest.app.source_sha,
+              previous: pointer?.install_id ?? null,
+              previous_version: pointer?.version ?? null,
+              updated_at: nowIso,
+            }
+            await writeJsonAtomic(layout.current, next)
+          }
+          const activePointer = await this.current()
+          const preserved = await this.#listPreservedVersions()
+          const installed = deduplicateInstalled(state.installed, {
+            version: candidate.version,
+            install_id: installId,
+            activated_at: activePointer?.updated_at ?? nowIso,
+            source_sha: candidate.manifest.app.source_sha,
+          })
+          const dangling = installed
+            .map(entry => entry.install_id)
+            .filter(id => !preserved.includes(id))
+          const updated: UpdateState = {
+            ...state,
+            channel,
+            checked_at: nowIso,
+            current: { version: candidate.version, install_id: installId },
+            latest: projected,
+            update_available: false,
+            last_error: null,
+            installed,
+            notification: nextNotification(state.notification, projected, false, nowIso),
+            reconciliation: {
+              reconciled_at: nowIso,
+              current_install_id: activePointer?.install_id ?? installId,
+              previous_install_id: activePointer?.previous ?? null,
+              preserved_versions: preserved,
+              duplicate_install_skipped: duplicateSkipped,
+              dangling_records: dangling,
+            },
+          }
+          await this.#persist(updated)
+          return updated
+        }
+      }
       const staging = join(layout.staging, `update-${randomBytes(6).toString('hex')}`)
       await mkdir(staging, { recursive: true, mode: 0o700 })
       try {
@@ -315,16 +477,13 @@ export class AppUpdater {
         const root = await locateTree(tree)
         await this.#verifyTree(root, candidate)
         await this.#smoke(root, candidate.version)
-        const installId = `${candidate.version}-${candidate.asset.sha256.slice(0, 12)}`
-        if (!isSafeVersionId(installId)) throw new UpdateError('update.invalid_version', 'install id is not path-safe')
-        const target = join(layout.versions, installId)
-        const existing = await stat(target).catch(() => undefined)
         if (existing === undefined) {
           await rename(root, target)
-        } else if (!existing.isDirectory()) {
-          throw new UpdateError('update.target_conflict', `install target is not a directory: ${target}`)
+        } else {
+          await rm(target, { recursive: true, force: true })
+          await rename(root, target)
         }
-        const pointer = await this.current()
+        const nowIso = new Date().toISOString()
         const next: AppCurrentPointer = {
           schema: APP_CURRENT_SCHEMA,
           schema_version: 1,
@@ -333,27 +492,38 @@ export class AppUpdater {
           source_sha: candidate.manifest.app.source_sha,
           previous: pointer?.install_id ?? null,
           previous_version: pointer?.version ?? null,
-          updated_at: new Date().toISOString(),
+          updated_at: nowIso,
         }
         await writeJsonAtomic(layout.current, next)
         await rm(staging, { recursive: true, force: true })
-        const installed = (state.installed.some(entry => entry.install_id === installId)
-          ? state.installed
-          : [...state.installed, {
-            version: candidate.version,
-            install_id: installId,
-            activated_at: next.updated_at,
-            source_sha: candidate.manifest.app.source_sha,
-          }]).slice(-20)
+        const preserved = await this.#listPreservedVersions()
+        const installed = deduplicateInstalled(state.installed, {
+          version: candidate.version,
+          install_id: installId,
+          activated_at: next.updated_at,
+          source_sha: candidate.manifest.app.source_sha,
+        })
+        const dangling = installed
+          .map(entry => entry.install_id)
+          .filter(id => !preserved.includes(id))
         const updated: UpdateState = {
           ...state,
           channel,
-          checked_at: new Date().toISOString(),
+          checked_at: nowIso,
           current: { version: candidate.version, install_id: installId },
-          latest: candidateOf(candidate),
+          latest: projected,
           update_available: false,
           last_error: null,
           installed,
+          notification: nextNotification(state.notification, projected, false, nowIso),
+          reconciliation: {
+            reconciled_at: nowIso,
+            current_install_id: next.install_id,
+            previous_install_id: next.previous,
+            preserved_versions: preserved,
+            duplicate_install_skipped: duplicateSkipped,
+            dangling_records: dangling,
+          },
         }
         await this.#persist(updated)
         return updated
@@ -406,6 +576,159 @@ export class AppUpdater {
     const content = await readFile(wrapper, 'utf8').catch(() => '')
     if (content.includes(layout.root)) await rm(wrapper, { force: true })
     return { removed: layout.root, data_preserved: this.#layout.home }
+  }
+
+  /**
+   * Acknowledge or dismiss the current update notification so repeated checks
+   * for the same release digest do not re-trigger notifications.
+   * @param options - target status (`seen` or `dismissed`) and optional id guard.
+   */
+  async acknowledgeNotification(options: {
+    readonly status: 'seen' | 'dismissed'
+    readonly id?: string | undefined
+  }): Promise<UpdateState> {
+    const state = await this.state()
+    if (state.notification === null) {
+      throw new UpdateError('update.no_notification', 'no update notification is active')
+    }
+    if (options.id !== undefined && options.id !== state.notification.id) {
+      throw new UpdateError('update.notification_mismatch', `notification ${options.id} does not match active notification ${state.notification.id}`)
+    }
+    const nowIso = new Date().toISOString()
+    const updated: UpdateState = {
+      ...state,
+      notification: {
+        ...state.notification,
+        status: options.status,
+        last_seen_at: nowIso,
+        dismissed_at: options.status === 'dismissed' ? nowIso : null,
+      },
+    }
+    await this.#persist(updated)
+    return updated
+  }
+
+  /**
+   * Reconcile persisted update metadata against the active pointer and preserved
+   * version directories on disk. Historical version assets are never deleted.
+   * @param options - optionally run a release check before reconciling.
+   */
+  async reconcile(options: {
+    readonly check?: boolean | undefined
+    readonly channel?: ReleaseChannel | undefined
+    readonly force?: boolean | undefined
+  } = {}): Promise<UpdateState> {
+    if (options.check === true) {
+      await this.check({ channel: options.channel, force: options.force })
+    }
+    await mkdir(this.installLayout.root, { recursive: true, mode: 0o700 })
+    return await withLock(join(this.installLayout.root, 'update.lock'), async () => {
+      const state = await this.state()
+      const pointer = await this.current()
+      const preserved = await this.#listPreservedVersions()
+      const dedupedInstalled: UpdateState['installed'][number][] = []
+      const seenIds = new Set<string>()
+      for (const entry of state.installed) {
+        if (seenIds.has(entry.install_id)) continue
+        seenIds.add(entry.install_id)
+        dedupedInstalled.push(entry)
+      }
+      if (pointer !== null && !seenIds.has(pointer.install_id)) {
+        dedupedInstalled.push({
+          version: pointer.version,
+          install_id: pointer.install_id,
+          activated_at: pointer.updated_at,
+          source_sha: pointer.source_sha,
+        })
+      }
+      const dangling = dedupedInstalled
+        .map(entry => entry.install_id)
+        .filter(id => !preserved.includes(id))
+      const currentVersion = pointer?.version ?? this.#runningVersion
+      const nowIso = new Date().toISOString()
+      const updateAvailable = state.latest !== null
+        && state.last_error?.code !== 'update.incompatible'
+        && compareVersions(state.latest.version, currentVersion) > 0
+      const notification = state.notification !== null
+        && !updateAvailable
+        && state.latest !== null
+        && state.notification.id === notificationIdOf(state.latest)
+        ? { ...state.notification, status: 'installed' as const, last_seen_at: nowIso }
+        : state.notification
+      const reconciled: UpdateState = {
+        ...state,
+        current: { version: currentVersion, install_id: pointer?.install_id ?? null },
+        update_available: updateAvailable,
+        installed: dedupedInstalled.slice(-20),
+        notification,
+        reconciliation: {
+          reconciled_at: nowIso,
+          current_install_id: pointer?.install_id ?? null,
+          previous_install_id: pointer?.previous ?? null,
+          preserved_versions: preserved,
+          duplicate_install_skipped: false,
+          dangling_records: dangling,
+        },
+      }
+      await this.#persist(reconciled)
+      return reconciled
+    })
+  }
+
+  /**
+   * Start a non-overlapping periodic release check loop.
+   *
+   * Automatic checks never download or install; they only persist state and
+   * invoke `onNotify` once per unseen release notification id.
+   * @param options - interval, channel, immediate check flag and callbacks.
+   * @returns an idempotent disposer that stops the schedule.
+   */
+  startSchedule(options: {
+    readonly intervalMs?: number | undefined
+    readonly channel?: ReleaseChannel | undefined
+    readonly runImmediately?: boolean | undefined
+    readonly onNotify?: ((state: UpdateState) => void) | undefined
+    readonly onError?: ((error: unknown) => void) | undefined
+  } = {}): () => void {
+    const intervalMs = options.intervalMs ?? this.#checkIntervalMs
+    if (!Number.isFinite(intervalMs) || intervalMs <= 0) {
+      throw new UpdateError('update.invalid_interval', 'check interval must be a positive finite number')
+    }
+    let stopped = false
+    let inFlight = false
+    let lastNotifiedId: string | null = null
+    const tick = async (): Promise<void> => {
+      if (stopped || inFlight) return
+      inFlight = true
+      try {
+        const state = await this.check({ channel: options.channel, force: true })
+        if (!stopped && state.notification !== null && state.notification.status === 'pending' && state.notification.id !== lastNotifiedId) {
+          lastNotifiedId = state.notification.id
+          options.onNotify?.(state)
+        }
+      } catch (error) {
+        if (!stopped) options.onError?.(error)
+      } finally {
+        inFlight = false
+      }
+    }
+    if (options.runImmediately === true) void tick()
+    const timer = setInterval(() => { void tick() }, intervalMs)
+    timer.unref?.()
+    return () => {
+      if (stopped) return
+      stopped = true
+      clearInterval(timer)
+    }
+  }
+
+  /** List preserved version directories under `installLayout.versions`. */
+  async #listPreservedVersions(): Promise<string[]> {
+    const entries = await readdir(this.installLayout.versions, { withFileTypes: true }).catch(() => [])
+    return entries
+      .filter(entry => entry.isDirectory() && isSafeVersionId(entry.name))
+      .map(entry => entry.name)
+      .sort((left, right) => left.localeCompare(right, 'en'))
   }
 
   /** Verify the extracted tree matches the signed manifest. */
@@ -469,10 +792,20 @@ async function locateTree(tree: string): Promise<string> {
   return tree
 }
 
+/** Insert or update one installed version record without creating duplicates. */
+function deduplicateInstalled(
+  existing: UpdateState['installed'],
+  next: UpdateState['installed'][number],
+): UpdateState['installed'] {
+  const filtered = existing.filter(entry => entry.install_id !== next.install_id)
+  return [...filtered, next].slice(-20)
+}
+
 /** Map update failures into a stable code and message. */
 export function mapUpdateError(error: unknown): UpdateError {
   if (error instanceof UpdateError) return error
   if (error instanceof NetworkError) return new UpdateError(`update.${error.code}`, error.message)
   if (error instanceof GiteaError) return new UpdateError(`update.${error.code}`, error.message)
+  if (error instanceof PublicIndexError) return new UpdateError(`update.${error.code}`, error.message)
   return new UpdateError('update.failed', error instanceof Error ? error.message : String(error))
 }

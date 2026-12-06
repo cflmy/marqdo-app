@@ -150,7 +150,7 @@ Commands:
   doctor [--json]
   repair [--json]
   report list|show|export|submit|delete|token [...]
-  update check|install|rollback [...]
+  update check|install|rollback|reconcile|notify [...]
   network check|audit [...]
   uninstall --confirm
   help | --version
@@ -225,13 +225,24 @@ async function runBootstrap(parsed: ParsedCommand, io: CliIO, runtime: () => Pro
   const offline = flag(parsed, 'offline')
   const asJson = booleanFlag(parsed, 'json')
   const app = await runtime()
+  const desktopProgress = process.env.MQDH_BOOTSTRAP_PROGRESS === '1'
   let last = ''
   const state = await app.bootstrap.run({
     ...(channel === undefined ? {} : { channel: channel as ReleaseChannel }),
     ...(offline === undefined ? {} : { offline }),
     ...(booleanFlag(parsed, 'force') ? { force: true } : {}),
-    ...(asJson ? {} : {
+    ...(asJson && !desktopProgress ? {} : {
       progress: (next: BootstrapState) => {
+        if (desktopProgress) {
+          const download = next.steps.find(step => step.id === 'download')
+          const transfer = download?.status === 'running' ? download.transfer ?? { received: 0, total: null } : null
+          const line = JSON.stringify({ phase: next.phase, transfer, error: next.last_error?.message })
+          if (line !== last) {
+            last = line
+            io.stderr(line + '\n')
+          }
+          return
+        }
         const line = `${next.status} ${next.phase}`
         if (line !== last) {
           last = line
@@ -467,6 +478,35 @@ async function runUpdate(parsed: ParsedCommand, io: CliIO, runtime: () => Promis
       if (!booleanFlag(parsed, 'confirm')) throw new UsageError('update rollback requires --confirm')
       const pointer = await updater.rollback({ confirm: true })
       io.stdout(booleanFlag(parsed, 'json') ? json(pointer) : `active ${pointer.version} (${pointer.install_id})\n`)
+      return 0
+    }
+    case 'reconcile': {
+      allowFlags(parsed, ['json', 'check', 'channel', 'force'])
+      const channel = flag(parsed, 'channel')
+      if (channel !== undefined && channel !== 'stable' && channel !== 'beta') throw new UsageError('--channel must be stable or beta')
+      const state = await updater.reconcile({
+        ...(booleanFlag(parsed, 'check') ? { check: true } : {}),
+        ...(channel === undefined ? {} : { channel: channel as ReleaseChannel }),
+        ...(booleanFlag(parsed, 'force') ? { force: true } : {}),
+      })
+      if (booleanFlag(parsed, 'json')) {
+        io.stdout(json(state))
+      } else {
+        const preserved = state.reconciliation?.preserved_versions.length ?? 0
+        io.stdout(`reconciled current=${state.current?.version ?? 'unknown'} preserved=${preserved} notification=${state.notification?.status ?? 'none'}\n`)
+      }
+      return 0
+    }
+    case 'notify': {
+      allowFlags(parsed, ['json', 'status', 'id'])
+      const status = flag(parsed, 'status')
+      if (status !== 'seen' && status !== 'dismissed') throw new UsageError('--status must be seen or dismissed')
+      const id = flag(parsed, 'id')
+      const state = await updater.acknowledgeNotification({
+        status,
+        ...(id === undefined ? {} : { id }),
+      })
+      io.stdout(booleanFlag(parsed, 'json') ? json(state) : `notification ${state.notification?.id ?? 'none'} ${state.notification?.status ?? 'none'}\n`)
       return 0
     }
     default:

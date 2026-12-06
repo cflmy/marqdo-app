@@ -10,16 +10,17 @@
  * @module @marqdo/mqdh-harness/ecosystem/sources
  */
 
-import { createHash } from 'node:crypto'
 import type { EgressClient } from '../network/client.ts'
 import { NetworkError } from '../network/client.ts'
 import { DEFAULT_AUTHORITY } from '../network/policy.ts'
 import { targetTriple } from '../platform/detect.ts'
 import { AUTHORITY_OWNER, giteaReleases, giteaText } from '../release/gitea.ts'
+import {
+  fetchPublicSnapshot, isReleaseWithdrawn, PUBLIC_INDEX_ORIGIN, PUBLIC_INDEX_POINTER, PublicIndexError,
+} from '../release/public-index.ts'
+import type { SnapshotAsset, SnapshotRelease } from '../release/public-index.ts'
 
-/** Official public release index pointer published by the root repository. */
-export const PUBLIC_INDEX_ORIGIN = 'https://marqdo.com'
-export const PUBLIC_INDEX_POINTER = `${PUBLIC_INDEX_ORIGIN}/data/current.json`
+export { PUBLIC_INDEX_ORIGIN, PUBLIC_INDEX_POINTER }
 
 /** Component ids the ecosystem manager can install from a release. */
 export type ReleasedComponent = 'cli' | 'knowledge' | 'view' | 'lint' | 'prove'
@@ -108,71 +109,6 @@ function assetNameFor(component: ReleasedComponent, tag: string, platform: strin
   return `marqdo${component === 'cli' ? '' : `-${component}`}-${version}-${platform}.${ext}`
 }
 
-interface SnapshotAsset {
-  readonly name: string
-  readonly size: number
-  readonly sha256: string
-  readonly target: string
-  readonly kind: string
-  readonly download_url: string
-  readonly platform_status: string
-}
-
-interface SnapshotRelease {
-  readonly component_id: string
-  readonly version: string
-  readonly tag: string
-  readonly channel: string
-  readonly source_sha: string
-  readonly release_url: string
-  readonly distribution_state: string
-  readonly assets: readonly SnapshotAsset[]
-}
-
-/** Fetch and SHA-256 verify the official public release snapshot from marqdo.com. */
-async function fetchPublicSnapshot(network: EgressClient): Promise<{ releases: readonly SnapshotRelease[] }> {
-  const pointerText = await releaseText(network, PUBLIC_INDEX_POINTER)
-  let pointer: Record<string, unknown>
-  try {
-    pointer = JSON.parse(pointerText) as Record<string, unknown>
-  } catch {
-    throw new ReleaseError('invalid_response', 'public release pointer is not valid JSON')
-  }
-  const sha256 = typeof pointer.sha256 === 'string' ? pointer.sha256.toLowerCase() : ''
-  const snapshotPath = typeof pointer.snapshot === 'string' ? pointer.snapshot : ''
-  if (pointer.schema_version !== 1 || !/^[0-9a-f]{64}$/.test(sha256) || snapshotPath !== `/data/snapshots/${sha256}.json`) {
-    throw new ReleaseError('invalid_response', 'public release pointer failed schema validation')
-  }
-  let response
-  try {
-    response = await network.request({
-      purpose: 'release',
-      url: `${PUBLIC_INDEX_ORIGIN}${snapshotPath}`,
-      method: 'GET',
-      maxBytes: 8 * 1024 * 1024,
-      timeoutMs: 30_000,
-    })
-  } catch (error) {
-    if (error instanceof NetworkError) throw new ReleaseError(error.code, error.message)
-    throw error
-  }
-  if (response.status < 200 || response.status >= 300) {
-    throw new ReleaseError(`http_${response.status}`, `public snapshot fetch failed with HTTP ${response.status}`)
-  }
-  const actual = createHash('sha256').update(response.body).digest('hex')
-  if (actual !== sha256) {
-    throw new ReleaseError('digest_mismatch', `public snapshot SHA-256 mismatch: expected ${sha256}, got ${actual}`)
-  }
-  let parsed: Record<string, unknown>
-  try {
-    parsed = JSON.parse(response.body.toString('utf8')) as Record<string, unknown>
-  } catch {
-    throw new ReleaseError('invalid_response', 'public snapshot is not valid JSON')
-  }
-  if (!Array.isArray(parsed.releases)) throw new ReleaseError('invalid_response', 'public snapshot has no releases array')
-  return { releases: parsed.releases as SnapshotRelease[] }
-}
-
 /** Resolve one component from the verified public snapshot. */
 async function discoverFromPublicSnapshot(
   component: ReleasedComponent,
@@ -183,10 +119,17 @@ async function discoverFromPublicSnapshot(
     channel?: 'stable' | 'beta' | undefined
   },
 ): Promise<ReleaseCandidate> {
-  const snapshot = await fetchPublicSnapshot(options.network)
+  let snapshot
+  try {
+    snapshot = (await fetchPublicSnapshot(options.network, { purpose: 'release' })).snapshot
+  } catch (error) {
+    if (error instanceof PublicIndexError) throw new ReleaseError(error.code, error.message)
+    throw error
+  }
   const matching = snapshot.releases
     .filter(release => release.component_id === component
       && release.distribution_state === 'available'
+      && !isReleaseWithdrawn(release, snapshot.withdrawals)
       && release.release_url.startsWith('https://github.com/cflmy/')
       && (options.channel !== 'stable' || release.channel === 'stable'))
     .sort((left, right) => compareTags(left.version, right.version))

@@ -27,6 +27,7 @@ export const READER_ERROR = {
   sourceInvalid: 'reader.source_invalid',
   sourceChanged: 'reader.source_changed',
   anchorMissing: 'reader.anchor_missing',
+  embedUnsupported: 'reader.embed_unsupported',
   exportFailed: 'reader.export_failed',
   manifestInvalid: 'reader.manifest_invalid',
   packageMissing: 'reader.package_missing',

@@ -35,7 +35,7 @@ Remove-Item -Recurse -Force src-tauri/resources -ErrorAction SilentlyContinue
 # The staged runtime archive is distributed separately;
 # dropping the install tree keeps the 2-core runner inside its disk budget.
 Remove-Item -Recurse -Force node_modules -ErrorAction SilentlyContinue
-if (-not (Test-Path src-tauri/icons/icon.ico)) { tauri icon apps/desktop/resources/icon.png --output src-tauri/icons }
+if (-not (Test-Path src-tauri/icons/icon.ico)) { tauri icon src-tauri/icons/icon.png --output src-tauri/icons }
 $env:MQDH_SOURCE_SHA = if ($env:MQDH_SOURCE_SHA) { $env:MQDH_SOURCE_SHA } else { (git rev-parse HEAD) }
 # Pass the version override as a config file: the npm tauri.cmd shim rewrites
 # quotes inconsistently with inline JSON on cmd.exe.
@@ -49,8 +49,13 @@ if (-not $setup) { throw 'NSIS installer was not produced' }
 New-Item -ItemType Directory -Force .ci | Out-Null
 $final = ".ci/mqdh-$version-windows-x86_64-setup.exe"
 Copy-Item $setup.FullName $final
-node scripts/tauri/collect-installer.mjs --installer $final nsis x86_64-pc-windows-msvc
-Write-Output "build-windows: silent install"
+$sigState = 'unsigned'
+if (Get-Command Get-AuthenticodeSignature -ErrorAction SilentlyContinue) {
+  $authSig = Get-AuthenticodeSignature -FilePath $final
+  if ($authSig.Status -eq 'Valid') { $sigState = 'signed' }
+}
+node scripts/tauri/collect-installer.mjs --installer $final nsis x86_64-pc-windows-msvc --signature $sigState
+Write-Output "build-windows: silent install (signature=$sigState)"
 $install = Start-Process -FilePath $final -ArgumentList '/S' -PassThru
 if (-not $install.WaitForExit(240000)) { $install.Kill(); throw 'NSIS silent install timed out' }
 if ($install.ExitCode -ne 0) { throw "NSIS silent install failed: $($install.ExitCode)" }
@@ -80,6 +85,24 @@ if ($smoke.ExitCode -ne 0) {
   throw "installed backend --smoke failed: $($smoke.ExitCode)"
 }
 Write-Output "build-windows: installed backend smoke passed"
+# Seed user config and private knowledge, then prove overwrite upgrade & uninstall preserve MQDH_HOME.
+$sentinelConfigDir = Join-Path $smokeHome 'config'
+$sentinelKnowDir = Join-Path $smokeHome 'knowledge/sources'
+New-Item -ItemType Directory -Force $sentinelConfigDir, $sentinelKnowDir | Out-Null
+$sentinelConfig = Join-Path $sentinelConfigDir 'user-sentinel.json'
+$sentinelNote = Join-Path $sentinelKnowDir 'sentinel.md'
+Set-Content -Path $sentinelConfig -Value '{"sentinel":"preserve-windows"}' -Encoding utf8NoBOM
+Set-Content -Path $sentinelNote -Value '# Private Note' -Encoding utf8NoBOM
+Write-Output "build-windows: overwrite upgrade"
+$upgrade = Start-Process -FilePath $final -ArgumentList '/S' -PassThru
+if (-not $upgrade.WaitForExit(240000)) { $upgrade.Kill(); throw 'NSIS overwrite upgrade timed out' }
+if ($upgrade.ExitCode -ne 0) { throw "NSIS overwrite upgrade failed: $($upgrade.ExitCode)" }
+$smoke2 = Start-Process -FilePath $installed -ArgumentList '--smoke' -PassThru -NoNewWindow
+if (-not $smoke2.WaitForExit(420000)) { $smoke2.Kill(); throw 'post-upgrade backend --smoke timed out' }
+if ($smoke2.ExitCode -ne 0) { throw "post-upgrade backend --smoke failed: $($smoke2.ExitCode)" }
+if ((Get-Content $sentinelConfig -Raw).Trim() -ne '{"sentinel":"preserve-windows"}') { throw 'overwrite upgrade altered user config' }
+if ((Get-Content $sentinelNote -Raw).Trim() -ne '# Private Note') { throw 'overwrite upgrade altered private knowledge' }
+Write-Output "build-windows: overwrite upgrade & user data preservation passed"
 $uninstall = Join-Path (Split-Path $installed) 'uninstall.exe'
 if (-not (Test-Path $uninstall)) { throw 'NSIS uninstaller not found' }
 $remove = Start-Process -FilePath $uninstall -ArgumentList '/S' -PassThru
@@ -89,4 +112,6 @@ for ($second = 0; $second -lt 20 -and (Test-Path $installed); $second++) {
   Start-Sleep -Seconds 1
 }
 if (Test-Path $installed) { throw 'NSIS uninstall left the application executable in place' }
-Write-Output "build-windows: OK $final"
+if ((Get-Content $sentinelConfig -Raw).Trim() -ne '{"sentinel":"preserve-windows"}') { throw 'uninstall altered user config' }
+if ((Get-Content $sentinelNote -Raw).Trim() -ne '# Private Note') { throw 'uninstall altered private knowledge' }
+Write-Output "build-windows: OK $final (signature=$sigState)"

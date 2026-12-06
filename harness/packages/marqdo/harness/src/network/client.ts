@@ -13,7 +13,7 @@
 import { createHash, randomBytes } from 'node:crypto'
 import { lookup as dnsLookup } from 'node:dns/promises'
 import { mkdir, open, readFile, rename, rm } from 'node:fs/promises'
-import { request as httpRequest } from 'node:http'
+import { Agent as HttpAgent, request as httpRequest } from 'node:http'
 import type { ClientRequest, IncomingHttpHeaders, IncomingMessage } from 'node:http'
 import { request as httpsRequest } from 'node:https'
 import type { RequestOptions } from 'node:https'
@@ -653,12 +653,18 @@ export class EgressClient {
     if (secure) common.servername = servername
     if (socket !== undefined) {
       const established = socket
-      common.createConnection = (): Socket => established
+      const tunnelAgent = new HttpAgent({ keepAlive: false })
+      tunnelAgent.createConnection = (): Socket => established
+      common.agent = tunnelAgent
     } else {
       common.hostname = chosen.address
       common.family = chosen.family
     }
-    const request = secure ? httpsRequest(common) : httpRequest(common)
+    // When a proxy tunnel socket is supplied, `#openProxyTunnel` has already
+    // wrapped HTTPS targets in TLS, so HTTP/1.1 framing rides directly on that
+    // socket via `httpRequest` and a single-use Agent instead of opening a
+    // second connection in `https`.
+    const request = secure && socket === undefined ? httpsRequest(common) : httpRequest(common)
     request.setTimeout(options.timeoutMs, () => {
       request.destroy(new NetworkError('timeout', `request exceeded ${options.timeoutMs} ms`))
     })

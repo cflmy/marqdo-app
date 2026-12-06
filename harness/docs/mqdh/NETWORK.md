@@ -8,7 +8,7 @@
 
 | purpose | 默认目标 | 触发 | 默认 |
 | --- | --- | --- | --- |
-| `release` | `https://git.cflmy.cn` | 发现/下载组件 Release | 允许（仅权威源或已配置镜像） |
+| `release` | `https://marqdo.com/data/current.json` + GitHub Release（`https://github.com/cflmy/*`）；自定义企业源走配置的 `releaseAuthority` | 发现/下载组件 Release | 允许（仅权威源或已配置镜像） |
 | `bootstrap` | 同上 | 首次启动解析候选 | 允许（仅权威源或已配置镜像） |
 | `update` | 同上 | 应用发行清单/安装包 | 允许（仅权威源或已配置镜像） |
 | `issue` | 配置的 Gitea API | 用户确认后提交 Issue | 允许（仅确认时） |

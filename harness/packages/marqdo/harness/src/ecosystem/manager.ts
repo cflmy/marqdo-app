@@ -28,6 +28,25 @@ import type { ReleasedComponent, ReleaseCandidate } from './sources.ts'
 /** Environment manifest schema. */
 export const ENVIRONMENT_SCHEMA = 'marqdo.mqdh.environment'
 
+/** Session environment pin registry schema. */
+export const SESSION_PINS_SCHEMA = 'marqdo.mqdh.session-pins'
+
+/** One active session-to-environment binding. */
+export interface SessionEnvironmentPin {
+  readonly session_id: string
+  readonly environment_id: string
+  readonly pinned_at: string
+  readonly version: string
+  readonly platform: string
+}
+
+/** Persisted session pin store. */
+interface SessionPinStore {
+  readonly schema: typeof SESSION_PINS_SCHEMA
+  readonly schema_version: 1
+  readonly pins: Record<string, SessionEnvironmentPin>
+}
+
 /** One installed environment. */
 export interface EnvironmentManifest {
   readonly schema: typeof ENVIRONMENT_SCHEMA
@@ -103,6 +122,7 @@ export interface EcosystemStatus {
   }[]
   readonly environments: readonly string[]
   readonly staging: readonly string[]
+  readonly pins: readonly SessionEnvironmentPin[]
 }
 
 /** Environment manifest/identity failure. */
@@ -249,6 +269,15 @@ async function findFile(root: string, name: string, maxDepth: number): Promise<s
   return undefined
 }
 
+/** Validate one session identifier used for environment pinning. */
+function assertValidSessionId(sessionId: string): string {
+  const trimmed = sessionId.trim()
+  if (!/^[A-Za-z0-9._:@-]{1,128}$/.test(trimmed) || trimmed.includes('..')) {
+    throw new EcosystemError(`invalid session id: ${sessionId}`)
+  }
+  return trimmed
+}
+
 /** The ecosystem installer/selector. */
 export class EcosystemManager {
   readonly #layout: MdhLayout
@@ -257,6 +286,156 @@ export class EcosystemManager {
   constructor(layout: MdhLayout, network: EgressClient) {
     this.#layout = layout
     this.#network = network
+  }
+
+  /** Path of the persisted session environment pin registry. */
+  get #sessionPinsPath(): string {
+    return join(this.#layout.ecosystem, 'session-pins.json')
+  }
+
+  /** Read the persisted session pin map. */
+  async #readPinMap(): Promise<Record<string, SessionEnvironmentPin>> {
+    const raw = await readJson<Partial<SessionPinStore>>(this.#sessionPinsPath)
+    if (raw === undefined || raw.schema !== SESSION_PINS_SCHEMA || raw.schema_version !== 1 || typeof raw.pins !== 'object' || raw.pins === null) {
+      return {}
+    }
+    const valid: Record<string, SessionEnvironmentPin> = {}
+    for (const [key, value] of Object.entries(raw.pins)) {
+      if (
+        value !== null
+        && typeof value === 'object'
+        && typeof value.session_id === 'string'
+        && typeof value.environment_id === 'string'
+        && typeof value.pinned_at === 'string'
+        && typeof value.version === 'string'
+        && typeof value.platform === 'string'
+        && /^[A-Za-z0-9._-]+$/.test(value.environment_id)
+      ) {
+        valid[key] = value
+      }
+    }
+    return valid
+  }
+
+  /** Persist the session pin map atomically. */
+  async #writePinMap(pins: Record<string, SessionEnvironmentPin>): Promise<void> {
+    await writeJsonAtomic(this.#sessionPinsPath, {
+      schema: SESSION_PINS_SCHEMA,
+      schema_version: 1,
+      pins,
+    } satisfies SessionPinStore)
+  }
+
+  /** Read one environment manifest by id. */
+  async environmentById(id: string): Promise<EnvironmentManifest | undefined> {
+    return await this.#environment(id)
+  }
+
+  /** List all active session environment pins sorted by session id. */
+  async sessionPins(): Promise<readonly SessionEnvironmentPin[]> {
+    const map = await this.#readPinMap()
+    return Object.values(map).sort((left, right) => left.session_id.localeCompare(right.session_id, 'en'))
+  }
+
+  /** Read the pinned environment binding for one session, if present. */
+  async sessionPin(sessionId: string): Promise<SessionEnvironmentPin | undefined> {
+    const id = assertValidSessionId(sessionId)
+    const map = await this.#readPinMap()
+    return map[id]
+  }
+
+  /**
+   * Pin one session to an installed environment so subsequent switches to
+   * `current.json` do not change the active task's CLI or Bundle.
+   *
+   * Idempotent when the session is already pinned and no explicit environment id
+   * is supplied: the existing pin is preserved even if `current.json` moved.
+   * @param sessionId - stable session or task identifier.
+   * @param options - optional explicit environment id to bind.
+   * @returns the persisted pin.
+   */
+  async pinSession(
+    sessionId: string,
+    options: { readonly environmentId?: string | undefined } = {},
+  ): Promise<SessionEnvironmentPin> {
+    const id = assertValidSessionId(sessionId)
+    return await withLock(join(this.#layout.ecosystem, 'install.lock'), async () => {
+      const map = await this.#readPinMap()
+      const existing = map[id]
+      if (existing !== undefined && options.environmentId === undefined) {
+        const verified = await this.#environment(existing.environment_id)
+        if (!verified) {
+          throw new EcosystemError(`pinned environment is missing for session ${id}: ${existing.environment_id}`)
+        }
+        return existing
+      }
+      const target = options.environmentId !== undefined
+        ? await this.#environment(options.environmentId)
+        : await this.current()
+      if (!target) {
+        throw new EcosystemError(
+          options.environmentId !== undefined
+            ? `environment does not exist: ${options.environmentId}`
+            : 'no active environment to pin',
+        )
+      }
+      const pin: SessionEnvironmentPin = {
+        session_id: id,
+        environment_id: target.id,
+        pinned_at: new Date().toISOString(),
+        version: target.version,
+        platform: target.platform,
+      }
+      map[id] = pin
+      await this.#writePinMap(map)
+      return pin
+    })
+  }
+
+  /**
+   * Release one session's environment pin so cleanup may reclaim unreferenced
+   * environments once no longer active or rollback targets.
+   * @param sessionId - stable session or task identifier.
+   * @returns whether a pin existed and which environment it held.
+   */
+  async releaseSession(sessionId: string): Promise<{ released: boolean; environment_id: string | null }> {
+    const id = assertValidSessionId(sessionId)
+    return await withLock(join(this.#layout.ecosystem, 'install.lock'), async () => {
+      const map = await this.#readPinMap()
+      const existing = map[id]
+      if (existing === undefined) return { released: false, environment_id: null }
+      const remaining: Record<string, SessionEnvironmentPin> = {}
+      for (const [key, value] of Object.entries(map)) {
+        if (key !== id) remaining[key] = value
+      }
+      await this.#writePinMap(remaining)
+      return { released: true, environment_id: existing.environment_id }
+    })
+  }
+
+  /**
+   * Resolve the effective environment for an optional session.
+   *
+   * When `sessionId` has an active pin, returns that pinned environment (and
+   * fails loud if its manifest disappeared rather than silently switching to a
+   * different `current`). Unpinned or global callers receive `current()`.
+   * @param sessionId - optional session identifier.
+   * @returns the resolved environment manifest, if any.
+   */
+  async resolveForSession(sessionId?: string | null): Promise<EnvironmentManifest | undefined> {
+    if (sessionId !== undefined && sessionId !== null && sessionId.trim() !== '') {
+      const id = assertValidSessionId(sessionId)
+      const map = await this.#readPinMap()
+      const pin = map[id]
+      if (pin !== undefined) {
+        const pinned = await this.#environment(pin.environment_id)
+        if (!pinned) {
+          throw new EcosystemError(`pinned environment is missing for session ${id}: ${pin.environment_id}`)
+        }
+        return pinned
+      }
+    }
+    return await this.current()
   }
 
   /** Read the active pointer. */
@@ -317,6 +496,7 @@ export class EcosystemManager {
       tools,
       environments,
       staging,
+      pins: await this.sessionPins(),
     }
   }
 
@@ -498,12 +678,17 @@ export class EcosystemManager {
 
   /**
    * Remove abandoned staging directories and unreferenced environments.
-   * Active and rollback targets are never removed.
+   * Active, rollback, and session-pinned environments are never removed.
    */
   async cleanup(): Promise<{ removed: string[]; kept: string[] }> {
     return await withLock(join(this.#layout.ecosystem, 'install.lock'), async () => {
       const pointer = await this.currentPointer()
-      const protectedIds = new Set([pointer?.environment, pointer?.previous].filter((id): id is string => Boolean(id)))
+      const pins = await this.#readPinMap()
+      const protectedIds = new Set([
+        pointer?.environment,
+        pointer?.previous,
+        ...Object.values(pins).map(pin => pin.environment_id),
+      ].filter((id): id is string => Boolean(id)))
       const removed: string[] = []
       for (const entry of await readdir(this.#layout.staging).catch(() => [] as string[])) {
         await rm(join(this.#layout.staging, entry), { recursive: true, force: true })

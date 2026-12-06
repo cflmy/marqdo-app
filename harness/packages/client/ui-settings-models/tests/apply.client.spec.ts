@@ -76,7 +76,10 @@ describe('ui-settings-models apply', () => {
   it('declares a live credential-onboarding switch without Host behavior', () => {
     expect(hostPlugin.Config({}).credentialOnboarding.get()).toBe(true)
     expect(hostPlugin.Config({ credentialOnboarding: false }).credentialOnboarding.get()).toBe(false)
+    expect(hostPlugin.Config({}).welcomeNotice.get()).toBe(true)
+    expect(hostPlugin.Config({ welcomeNotice: false }).welcomeNotice.get()).toBe(false)
     expect(hostPlugin.Config['~standard'].validate({ credentialOnboarding: 'false' })).toHaveProperty('issues')
+    expect(hostPlugin.Config['~standard'].validate({ welcomeNotice: 'false' })).toHaveProperty('issues')
     hostPlugin.apply(new Context(), hostPlugin.Config({}))
   })
 
@@ -103,7 +106,7 @@ describe('ui-settings-models apply', () => {
       const value = createSnapshotStore<boolean | undefined>(undefined)
       const read = (): boolean | undefined => value.getSnapshot()
       const ref = { get: read, getSnapshot: read, subscribe: (fn: () => void) => value.subscribe(fn) }
-      await ctx.plugin({ inject: [...inject], apply }, { credentialOnboarding: ref }).await()
+      await ctx.plugin({ inject: [...inject], apply }, { ...syncedConfig({}), credentialOnboarding: ref }).await()
       const source = automaticSource(slots)
       expect(source.getSnapshot()).toBe(true)
       const listener = vi.fn()
@@ -125,6 +128,21 @@ describe('ui-settings-models apply', () => {
       await ctx.plugin({ inject: [...inject], apply }, syncedConfig({ credentialOnboarding: true })).await()
       expect(slots.entries('settings.onboarding').map(entry => entry.options.id)).toEqual(['deepseek-official'])
       expect(automaticSource(slots).getSnapshot()).toBe(false)
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('skips the upstream preview notice when welcomeNotice is disabled while keeping model onboarding automatic', async () => {
+    const { ctx, slots } = await bench()
+    declare(slots)
+    try {
+      await ctx.plugin(
+        { inject: [...inject], apply },
+        syncedConfig({ credentialOnboarding: true, welcomeNotice: false }),
+      ).await()
+      expect(slots.entries('settings.onboarding').map(entry => entry.options.id)).toEqual(['deepseek-official'])
+      expect(automaticSource(slots).getSnapshot()).toBe(true)
     } finally {
       await ctx.fiber.dispose()
     }

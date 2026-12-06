@@ -50,11 +50,13 @@ it('closes the blank tab on request failure without later navigating it', () => 
   expect(close).toHaveBeenCalledOnce()
   expect(replace).not.toHaveBeenCalled()
 })
-it('retains the manual link route when popup opening is blocked', () => {
-  vi.spyOn(window, 'open').mockReturnValue(null)
+it('retains the manual link route when popup opening is blocked and hands off authorizeUrl directly', () => {
+  const open = vi.spyOn(window, 'open').mockReturnValue(null)
   const browser = new BrowserLogin(url => url)
   browser.begin()
   expect(() => { browser.follow(view('waiting-browser', 'https://platform.deepseek.com/dsh/authorize')) }).not.toThrow()
+  expect(open).toHaveBeenNthCalledWith(1, 'about:blank', '_blank')
+  expect(open).toHaveBeenNthCalledWith(2, 'https://platform.deepseek.com/dsh/authorize', '_blank', 'noopener,noreferrer')
 })
 
 it('closes the pending tab when the authenticated start request rejects', async () => {

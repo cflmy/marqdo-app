@@ -34,11 +34,11 @@ if [ -z "$cli_sha" ] && [ -n "${MARQDO_BIN:-}" ]; then
     cli_sha="$(cat "$(dirname "$MARQDO_BIN")/SOURCE_SHA" 2>/dev/null || true)"
 fi
 if [ -z "$cli" ]; then
-    version="3.0.0-rc.7"
+    version="3.1.0-beta.1"
     archive="$work/marqdo-$version.tar.gz"
-    url="https://github.com/cflmy/marqdo-cli/releases"
-    expected="10714820c9620b1b7b0da59e8d3930fc71b769a722aa80ede6fa889659de4613"
-    echo "mqdh ci: downloading pinned CLI $version"
+    url="https://github.com/cflmy/marqdo-cli/releases/download/v$version/marqdo-$version-x86_64-unknown-linux-gnu.tar.gz"
+    expected="c517f52d8195b9ef407bceba548ec20075f4e57efcc9c4216ecb947c31257e15"
+    echo "mqdh ci: downloading pinned public CLI $version"
     curl -fsSL --retry 3 --max-time 300 -o "$archive" "$url"
     actual="$(sha256sum "$archive" | awk '{print $1}')"
     if [ "$actual" != "$expected" ]; then
@@ -47,7 +47,22 @@ if [ -z "$cli" ]; then
     fi
     tar -xzf "$archive" -C "$work"
     cli="$(find "$work" -maxdepth 2 -type f -name marqdo -print -quit)"
-    cli_sha="$(cat "$(dirname "$cli")/SOURCE_SHA")"
+    cli_dir="$(dirname "$cli")"
+    if [ ! -d "$cli_dir/stdlib" ]; then
+        std_archive="$work/marqdo-stdlib-$version.tar.gz"
+        std_url="https://github.com/cflmy/marqdo-std/releases/download/stdlib-v$version/marqdo-stdlib-$version.tar.gz"
+        std_expected="75a6996b58fdcaa34bc07685c10b75830ec0156fa723144703c51c84820990e2"
+        echo "mqdh ci: downloading pinned public Std Bundle $version"
+        curl -fsSL --retry 3 --max-time 300 -o "$std_archive" "$std_url"
+        std_actual="$(sha256sum "$std_archive" | awk '{print $1}')"
+        if [ "$std_actual" != "$std_expected" ]; then
+            echo "mqdh ci: Std Bundle archive digest mismatch: $std_actual" >&2
+            exit 1
+        fi
+        mkdir -p "$cli_dir/stdlib"
+        tar -xzf "$std_archive" -C "$cli_dir/stdlib"
+    fi
+    cli_sha="$(cat "$cli_dir/SOURCE_SHA")"
 fi
 test -x "$cli"
 echo "mqdh ci: cli=$cli source_sha=${cli_sha:-unknown}"

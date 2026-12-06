@@ -31,6 +31,7 @@ export const MARKET_ERROR = {
   installFailed: 'market.install_failed',
   archiveUnsafe: 'market.archive_unsafe',
   digestMismatch: 'market.digest_mismatch',
+  signatureInvalid: 'market.signature_invalid',
   capabilityNotInstalled: 'extension.not_installed',
   capabilityProjectReferenced: 'extension.project_referenced',
   capabilityVersionUnknown: 'extension.version_unknown',

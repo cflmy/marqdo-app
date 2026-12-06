@@ -14,8 +14,19 @@ const version = values.get('version')
 const source = values.get('source')
 const assetPath = resolve(values.get('asset'))
 const out = resolve(values.get('out'))
+const signature = values.get('signature') ?? 'unsigned'
+if (signature !== 'signed' && signature !== 'unsigned') {
+  throw new Error(`--signature must be signed or unsigned, got: ${signature}`)
+}
+const overwriteUpgrade = values.get('overwrite-upgrade') === 'true'
+const userDataPreserved = values.get('user-data-preserved') === 'true'
 if (!/^[0-9a-f]{40}$/.test(source ?? '')) throw new Error('--source must be 40 hex')
 const bytes = await readFile(assetPath)
+const unverified = []
+if (signature === 'unsigned') {
+  unverified.push(`${platform} OS code signing / notarization (UNVERIFIED: credentials not configured)`)
+}
+unverified.push(`${platform} GUI interactive desktop acceptance (UNVERIFIED in headless CI runner)`)
 const record = {
   schema: 'marqdo.mqdh.platform-evidence',
   schema_version: 1,
@@ -33,7 +44,15 @@ const record = {
     head_sha: source,
   },
   assets: [{ name: basename(assetPath), size: bytes.byteLength, sha256: createHash('sha256').update(bytes).digest('hex'), target }],
-  signature: 'unsigned',
+  signature,
+  checks: {
+    install: true,
+    launch_smoke: true,
+    overwrite_upgrade: overwriteUpgrade,
+    user_data_preserved: userDataPreserved,
+    uninstall: true,
+  },
+  unverified,
 }
 await writeFile(out, `${JSON.stringify(record, null, 2)}\n`, { mode: 0o644 })
 console.log(out)

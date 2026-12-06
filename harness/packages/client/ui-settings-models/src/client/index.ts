@@ -49,6 +49,9 @@ const NS = 'settings.models'
 /** Credential-onboarding choice while the Host sends none; the Host schema default. */
 const ABSENT_CREDENTIAL_ONBOARDING = true
 
+/** Preview-notice choice while the Host sends none; the Host schema default. */
+const ABSENT_WELCOME_NOTICE = true
+
 export type {
   ModelsSettingsState, ProviderDirectoryEntry, ProviderRow,
 } from './store.ts'
@@ -151,7 +154,7 @@ export function apply(ctx: ClientContext, config: SyncedConfig<ModelsConfig>): v
       'settings.models.footer': { kind: 'list', scope: 'root' },
     },
   }, ModelsSection))
-  if (!nativeShell) ctx.slots.inject('settings.onboarding', () => ctx.slots.register({
+  if (!nativeShell && (config.welcomeNotice?.get() ?? ABSENT_WELCOME_NOTICE)) ctx.slots.inject('settings.onboarding', () => ctx.slots.register({
     name: 'settings.onboarding',
     id: 'welcome-notice',
     order: -100,

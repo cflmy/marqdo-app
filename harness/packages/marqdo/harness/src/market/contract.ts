@@ -9,6 +9,7 @@
  * @module @marqdo/mqdh-harness/market/contract
  */
 
+import { verify as verifyCrypto } from 'node:crypto'
 import { MarketError } from './errors.ts'
 
 /** Kinds that can appear in the market. Std and private knowledge never do. */
@@ -25,7 +26,7 @@ export type MarketChange = 'new' | 'changed' | 'unchanged' | 'stale'
 
 /** Display-only signature state; no central trust decision is made here. */
 export interface MarketSignature {
-  readonly status: 'unsigned' | 'present'
+  readonly status: 'unsigned' | 'present' | 'verified' | 'invalid'
   readonly algorithm: string | null
   readonly key_id: string | null
   readonly value: string | null
@@ -377,7 +378,40 @@ export function parseSignature(value: unknown, label: string): MarketSignature {
   if (algorithm === null || keyId === null || signature === null) {
     throw new MarketError('market.config_invalid', `${label} needs algorithm, key_id and value`)
   }
-  return { status: 'present', algorithm, key_id: keyId, value: signature }
+  const rawStatus = optionalString(record, 'status', label)
+  const status: MarketSignature['status'] = rawStatus === 'verified' || rawStatus === 'invalid' || rawStatus === 'present'
+    ? rawStatus
+    : 'present'
+  return { status, algorithm, key_id: keyId, value: signature }
+}
+
+/**
+ * Verify a market asset's detached Ed25519 signature against a user-supplied
+ * public key. Unsigned entries remain `unsigned` without gatekeeping; entries
+ * with a signature but no key remain `present`.
+ * @param sha256 - lowercase hex SHA-256 of the verified archive bytes.
+ * @param signature - declared signature metadata.
+ * @param publicKeyPem - optional PEM-encoded Ed25519 public key.
+ * @returns the signature with its verification outcome.
+ */
+export function verifyMarketSignature(
+  sha256: string,
+  signature: MarketSignature,
+  publicKeyPem?: string,
+): MarketSignature {
+  if (signature.status === 'unsigned' || signature.value === null) return signature
+  if (publicKeyPem === undefined) return { ...signature, status: 'present' }
+  if (signature.algorithm?.toLowerCase() !== 'ed25519') {
+    return { ...signature, status: 'invalid' }
+  }
+  try {
+    const payload = Buffer.from(`sha256:${sha256.toLowerCase()}`, 'utf8')
+    const sigBytes = Buffer.from(signature.value, 'base64')
+    const ok = verifyCrypto(null, payload, publicKeyPem, sigBytes)
+    return { ...signature, status: ok ? 'verified' : 'invalid' }
+  } catch {
+    return { ...signature, status: 'invalid' }
+  }
 }
 
 /** Validate a digest string, normalizing to lowercase bare hex. */

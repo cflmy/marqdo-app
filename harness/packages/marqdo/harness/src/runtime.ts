@@ -16,11 +16,13 @@ import type { MdhLayout } from './core/home.ts'
 import { EcosystemManager } from './ecosystem/manager.ts'
 import type { EcosystemStatus } from './ecosystem/manager.ts'
 import { EvidenceStore } from './execution/evidence.ts'
+import { ScopeError, ScopedStepStore } from './execution/scope.ts'
+import type { ScopedStepRecord } from './execution/scope.ts'
 import { ReaderService } from './reader/service.ts'
 import type { ReaderSourceText, ReaderStatus } from './reader/service.ts'
 import type { ReaderPackage, ReaderViewTool } from './reader/contract.ts'
 import type { RunEvidence, RunRecord } from './execution/evidence.ts'
-import { MarqdoCli } from './execution/cli.ts'
+import { grantArguments, MarqdoCli } from './execution/cli.ts'
 import type { CheckedDocument, ExecutedDocument, Grants, SandboxMode } from './execution/cli.ts'
 import { formatSignature } from './execution/analysis.ts'
 import type { AnalysisFunction } from './execution/analysis.ts'
@@ -117,6 +119,7 @@ export class MdhRuntime {
   readonly knowledge: KnowledgeManager
   readonly reader: ReaderService
   readonly evidence: EvidenceStore
+  readonly scopes: ScopedStepStore
   readonly #cliCache = new Map<string, { cli: MarqdoCli }>()
   readonly #analysisCache = new Map<string, CheckedDocument>()
 
@@ -151,6 +154,7 @@ export class MdhRuntime {
       cliVersion: async () => (await this.ecosystem.current())?.version ?? null,
     })
     this.evidence = new EvidenceStore(layout.runs)
+    this.scopes = new ScopedStepStore(join(layout.evidence, 'scopes'))
     this.knowledge = new KnowledgeManager({
       layout,
       cli: () => this.cli(),
@@ -203,9 +207,9 @@ export class MdhRuntime {
   }
 
   /** The installed CLI, when an environment exists or an override is configured. */
-  async cli(): Promise<MarqdoCli | undefined> {
+  async cli(sessionId?: string | null): Promise<MarqdoCli | undefined> {
     const override = await overrideCli()
-    const environment = await this.ecosystem.current()
+    const environment = await this.ecosystem.resolveForSession(sessionId)
     const bin = override?.bin ?? (environment ? join(this.layout.environments, environment.id, environment.cli_path) : undefined)
     if (!bin) return undefined
     const cached = this.#cliCache.get(bin)
@@ -222,9 +226,9 @@ export class MdhRuntime {
   }
 
   /** Resolve the Tool home asynchronously and cache a CLI first. */
-  async prepareCli(): Promise<{ cli: MarqdoCli; toolHome: string } | undefined> {
-    const cli = await this.cli()
-    const environment = await this.ecosystem.current()
+  async prepareCli(sessionId?: string | null): Promise<{ cli: MarqdoCli; toolHome: string } | undefined> {
+    const cli = await this.cli(sessionId)
+    const environment = await this.ecosystem.resolveForSession(sessionId)
     if (!cli || !environment) return undefined
     return { cli, toolHome: join(this.layout.environments, environment.id, environment.tool_home) }
   }
@@ -332,16 +336,17 @@ export class MdhRuntime {
     }
   }
 
-  /** Static check with a source-digest cache. */
-  async check(relativePath: string): Promise<CheckedDocument> {
+  /** Static check with a source-digest cache scoped to the resolved CLI binary. */
+  async check(relativePath: string, options: { readonly sessionId?: string | null | undefined } = {}): Promise<CheckedDocument> {
     const absolute = await resolveDocument(this.workspace, relativePath)
     const digest = await digestFile(absolute)
-    const cached = this.#analysisCache.get(relativePath)
-    if (cached && cached.sourceDigest === digest) return cached
-    const cli = await this.cli()
+    const cli = await this.cli(options.sessionId)
     if (!cli) throw new Error('no Marqdo CLI is installed; install a trusted runtime from the Ecosystem page')
+    const cacheKey = `${cli.bin}:${relativePath}`
+    const cached = this.#analysisCache.get(cacheKey)
+    if (cached && cached.sourceDigest === digest) return cached
     const checked = await cli.check(relativePath)
-    this.#analysisCache.set(relativePath, checked)
+    this.#analysisCache.set(cacheKey, checked)
     return checked
   }
 
@@ -508,6 +513,8 @@ export class MdhRuntime {
 
   /**
    * Execute one checked document through the CLI and persist evidence.
+   * When `sessionId` is supplied, the session is pinned to its active
+   * environment before execution so later `current` switches do not affect it.
    * The caller has already obtained approval.
    */
   async execute(input: {
@@ -518,8 +525,18 @@ export class MdhRuntime {
     mode: SandboxMode
     grants: Grants
     checked: CheckedDocument
+    sessionId?: string | null | undefined
+    maxRunMs?: number | undefined
   }): Promise<{ executed: ExecutedDocument; evidence: RunEvidence; record: RunRecord }> {
-    const cli = await this.cli()
+    const sessionId = input.sessionId?.trim() || null
+    if (sessionId !== null) {
+      const existingPin = await this.ecosystem.sessionPin(sessionId)
+      if (existingPin === undefined && (await this.ecosystem.current()) !== undefined) {
+        await this.ecosystem.pinSession(sessionId)
+      }
+    }
+    const environment = await this.ecosystem.resolveForSession(sessionId)
+    const cli = await this.cli(sessionId)
     if (!cli) throw new Error('no Marqdo CLI is installed')
     const executed = await cli.execute({
       relativePath: input.relativePath,
@@ -529,9 +546,8 @@ export class MdhRuntime {
       mode: input.mode,
       grants: input.grants,
       expectedAnalysisDigest: input.checked.analysis.digest,
-      limits: { timeoutMs: this.config.maxRunMs ?? 300_000 },
+      limits: { timeoutMs: input.maxRunMs ?? this.config.maxRunMs ?? 300_000 },
     })
-    const environment = await this.ecosystem.current()
     let lockDigest: string | null = null
     try {
       lockDigest = await digestFile(join(this.workspace, 'marqdo.lock'))
@@ -580,6 +596,97 @@ export class MdhRuntime {
     return { executed, evidence: record, record: stored }
   }
 
+  /**
+   * Bind one approved local workflow step to its checked document, function,
+   * rule version, mode/grants, budget and pinned session environment.
+   */
+  async createScopedStep(input: {
+    readonly sessionId: string
+    readonly ruleVersion: string
+    readonly relativePath: string
+    readonly action: 'run' | 'call'
+    readonly functionName?: string | undefined
+    readonly mode: SandboxMode
+    readonly grants: Grants
+    readonly maxRuns?: number | undefined
+    readonly maxRunMs?: number | undefined
+  }): Promise<ScopedStepRecord> {
+    // Validate mode/grants strictly before persisting a scope.
+    grantArguments(input.mode, input.grants)
+    const existingPin = await this.ecosystem.sessionPin(input.sessionId)
+    if (existingPin === undefined && (await this.ecosystem.current()) !== undefined) {
+      await this.ecosystem.pinSession(input.sessionId)
+    }
+    const environment = await this.ecosystem.resolveForSession(input.sessionId)
+    const checked = await this.check(input.relativePath, { sessionId: input.sessionId })
+    return await this.scopes.create({
+      sessionId: input.sessionId,
+      ruleVersion: input.ruleVersion,
+      workspace: this.workspace,
+      checked,
+      action: input.action,
+      functionName: input.functionName,
+      mode: input.mode,
+      grants: input.grants,
+      environmentId: environment?.id ?? null,
+      maxRuns: input.maxRuns,
+      maxRunMs: input.maxRunMs ?? this.config.maxRunMs,
+    })
+  }
+
+  /**
+   * Execute inside an already-bound scoped step, enforcing target identity,
+   * grant bounds, source/lock freshness, session environment pin and budget.
+   */
+  async executeScopedStep(input: {
+    readonly stepId: string
+    readonly args?: readonly string[] | undefined
+    readonly document?: string | undefined
+    readonly action?: 'run' | 'call' | undefined
+    readonly functionName?: string | undefined
+    readonly mode?: SandboxMode | undefined
+    readonly grants?: Grants | undefined
+  }): Promise<{
+    step: ScopedStepRecord
+    executed: ExecutedDocument
+    evidence: RunEvidence
+    record: RunRecord
+  }> {
+    const step = await this.scopes.read(input.stepId)
+    if (step === null) throw new ScopeError('scope.not_found', `unknown scoped step: ${input.stepId}`)
+    await this.scopes.assertExecutionAllowed(step, {
+      document: input.document,
+      action: input.action,
+      functionName: input.functionName,
+      mode: input.mode,
+      grants: input.grants,
+    })
+    const checked = await this.check(step.document, { sessionId: step.session_id })
+    if (checked.analysis.digest !== step.analysis_digest) {
+      throw new ScopeError('scope.stale_analysis', 'analysis digest changed since scope binding; re-check and re-approve')
+    }
+    const result = await this.execute({
+      relativePath: step.document,
+      action: step.action,
+      functionName: step.function_name ?? undefined,
+      args: input.args,
+      mode: input.mode ?? step.mode,
+      grants: input.grants ?? step.grants,
+      checked,
+      sessionId: step.session_id,
+      maxRunMs: step.budget.max_run_ms,
+    })
+    const updated = await this.scopes.recordRun(step.step_id, {
+      run_id: result.evidence.run_id,
+      executed_at: result.evidence.created_at,
+      status: result.evidence.status,
+      arguments: [...(input.args ?? [])],
+      environment_id: result.evidence.environment_id,
+      value_render: result.evidence.result.value_render,
+    })
+    return { step: updated, ...result }
+  }
+
   /** Search enabled private knowledge collections. */
   async searchKnowledge(
     query: string,
@@ -594,6 +701,9 @@ function renderResult(value: unknown): string | null {
   if (typeof value !== 'object' || value === null) return null
   const record = value as Record<string, unknown>
   if (typeof record.type === 'string' && typeof record.decimal === 'string') return record.decimal
+  if (record.type === 'float' && typeof record.value === 'number' && Number.isFinite(record.value)) {
+    return String(record.value)
+  }
   return JSON.stringify(value)
 }
 

@@ -2,6 +2,10 @@
   --dsw-focus-ring-color: light-dark(#536742, #a7b996);
 }
 
+:global(body[data-ds-dark-theme]) .brandMark {
+  content: url('/mqdh/brand-dark.png');
+}
+
 :global([data-panel-entry='marqdo']):has(> :global(button[aria-current='page'])) {
   --dsw-alias-interactive-bg-hover: light-dark(#dce4d6, #414b3a);
 }

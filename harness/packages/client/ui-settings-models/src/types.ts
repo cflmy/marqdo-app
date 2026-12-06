@@ -5,4 +5,6 @@ import type { Volatile } from '@deepseek-ai/cordis'
 export interface ModelsConfig {
   /** Offer the browser API-key step automatically when no native shell owns credential onboarding. */
   credentialOnboarding: Volatile<boolean>
+  /** Show the upstream preview notice before credential onboarding when no native shell owns onboarding. */
+  welcomeNotice: Volatile<boolean>
 }

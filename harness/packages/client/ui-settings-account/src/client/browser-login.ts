@@ -63,7 +63,9 @@ export class BrowserLogin {
     }
     if (!attempt?.authorizeUrl || this.navigated) return
     this.navigated = true
-    if (this.popup && !this.popup.closed) this.popup.location.replace(this.destination(attempt.authorizeUrl))
+    const destination = this.destination(attempt.authorizeUrl)
+    if (this.popup && !this.popup.closed) this.popup.location.replace(destination)
+    else window.open(destination, '_blank', 'noopener,noreferrer')
   }
 
   /** Close the owned authorization tab and stop following its attempt. */

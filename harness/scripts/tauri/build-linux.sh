@@ -21,7 +21,7 @@ node scripts/tauri/runtime-dependency.mjs "$archive" "$target"
 runtime_archive="$(cat "$out/runtime-dependency-$target.txt")"
 
 if [ ! -f src-tauri/icons/icon.ico ] || [ ! -f src-tauri/icons/icon.icns ]; then
-    tauri icon apps/desktop/resources/icon.png --output src-tauri/icons >/dev/null
+    tauri icon src-tauri/icons/icon.png --output src-tauri/icons >/dev/null
 fi
 
 export MQDH_SOURCE_SHA="${MQDH_SOURCE_SHA:-$(git rev-parse HEAD)}"
@@ -61,10 +61,23 @@ else
 fi
 test -x "$binary"
 "$binary" --version | grep -F -- "$version"
-MQDH_HOME="$smoke/MQDH Home" MQDH_TAURI_RUNTIME_ARCHIVE="$runtime_archive" "$binary" --smoke
+smoke_home="$smoke/MQDH Home"
+MQDH_HOME="$smoke_home" MQDH_TAURI_RUNTIME_ARCHIVE="$runtime_archive" "$binary" --smoke
+# Seed user config and private knowledge to prove overwrite upgrade & uninstall preserve MQDH_HOME.
+mkdir -p "$smoke_home/config" "$smoke_home/knowledge/sources"
+printf '{"sentinel":"preserve-linux"}\n' > "$smoke_home/config/user-sentinel.json"
+printf '# Private Note\n' > "$smoke_home/knowledge/sources/sentinel.md"
 if [ "${MQDH_CI_PROVIDER:-}" = "github-actions" ]; then
+    echo "build-linux: overwrite upgrade"
+    sudo dpkg -i "$final"
+    "$binary" --version | grep -F -- "$version"
+    MQDH_HOME="$smoke_home" MQDH_TAURI_RUNTIME_ARCHIVE="$runtime_archive" "$binary" --smoke
+    grep -Fx '{"sentinel":"preserve-linux"}' "$smoke_home/config/user-sentinel.json"
+    grep -Fx '# Private Note' "$smoke_home/knowledge/sources/sentinel.md"
     sudo dpkg -r "$package"
     test ! -e "$binary"
+    grep -Fx '{"sentinel":"preserve-linux"}' "$smoke_home/config/user-sentinel.json"
+    grep -Fx '# Private Note' "$smoke_home/knowledge/sources/sentinel.md"
     trap 'rm -rf "$smoke"' EXIT
 fi
 echo "build-linux: OK $final"

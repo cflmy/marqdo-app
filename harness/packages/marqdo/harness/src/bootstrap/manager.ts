@@ -58,6 +58,8 @@ export interface BootstrapStep {
   readonly code: string | null
   readonly started_at: string | null
   readonly finished_at: string | null
+  /** Actual bytes for the current archive, when reported by the downloader. */
+  readonly transfer?: Readonly<{ received: number; total: number | null }>
 }
 
 /** One default Tool's state. */
@@ -608,6 +610,7 @@ export class BootstrapManager {
       phase = 'install'
       beginStep('download')
       beginStep('activate')
+      await commit()
       const installed = await this.#runtime.ecosystem.install({
         platform: platform.target,
         ...(offlineRuntime === undefined ? {} : { offlineArchive: offlineRuntime }),
@@ -617,7 +620,7 @@ export class BootstrapManager {
           const detail = total === null
             ? `${progress.received} bytes`
             : `${progress.received}/${total} bytes (${Math.min(100, Math.round((progress.received / total) * 100))}%)`
-          patchStep('download', { detail })
+          patchStep('download', { detail, transfer: { received: progress.received, total } })
           const now = Date.now()
           if (now - lastPersist >= 500) {
             lastPersist = now
@@ -626,6 +629,7 @@ export class BootstrapManager {
           }
         },
         smoke: async (context) => {
+          finishStep('download', 'ok', steps.find(step => step.id === 'download')?.detail ?? null)
           beginStep('smoke-runtime')
           await commit()
           smoke = await this.#smokeRuntime(context)

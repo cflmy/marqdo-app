@@ -9,6 +9,8 @@
 | `apps/cli/package.json` | 增加 `@deepseek-ai/cordis-plugin-group` 运行时依赖 | app-boot 将其列为 peer；生产部署闭包需要它 | 上游依赖声明 | `pnpm install --frozen-lockfile`；部署 smoke | 可作为通用打包修复回馈 | 上游把该 peer 改为直接依赖 |
 | `packages/marqdo/harness`、`packages/marqdo/bundle`、`scripts/mqdh.mjs`、`docs/mqdh` | 新增下游产品代码与文档 | Marqdo Harness 产品能力 | 新包，不改上游 | `scripts/ci.sh` | 无 | 不适用 |
 | `packages/client/ui-sidebar/src/client/SidebarRoot.tsx` | 为导航行提供 `data-panel-entry` | MQDH 按稳定 ID 设置 Marqdo 选中态，侧栏继续负责交互和布局 | 复用原有组件及选中态 token | Chromium 整页核对浅深色与键盘导航 | 无 | 上游提供导航行样式入口时 |
+| `packages/client/ui-settings-models/src/{types,index,client/index}.ts` | 新增默认开启的 `welcomeNotice` 配置项 | MQDH 桌面首次启动跳过上游 DSH Preview Notice，直接进入 DeepSeek 账号 / API Key 引导，不改动 DSH 默认行为 | 通过 bundle patch 的 `ui-settings-models.config.welcomeNotice: false` 注入 | `packages/client/ui-settings-models/tests/apply.client.spec.ts`、`packages/marqdo/harness/tests/bundle.test.ts` | 无 | 上游为 Preview Notice 提供内置配置开关时 |
+| `packages/client/ui-settings-account/src/client/browser-login.ts` | 当预开 `about:blank` 窗口被 WebView 拦截时，收到 `authorizeUrl` 后以 `window.open(destination, '_blank', 'noopener,noreferrer')` 触发外链交接 | 让 Tauri 桌面壳的 `on_new_window` 能把 DeepSeek 官方授权页直接交给系统浏览器，同时保留复制链接回退 | 仍走浏览器标准 `window.open`，不引入自定义 IPC | `packages/client/ui-settings-account/tests/browser-login.client.spec.ts` | 无 | 上游在 `BrowserLogin` 内置桌面外链交接或允许直接打开 `authorizeUrl` 时 |
 
 ## 未修改但依赖的上游 seam
 

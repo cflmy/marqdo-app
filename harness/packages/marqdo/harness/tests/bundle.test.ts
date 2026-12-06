@@ -50,6 +50,8 @@ test('the product bundle disables the Node PTC preset and plugin installation', 
   assert.equal(byId.get('message-feedback')?.disabled, true)
   assert.equal(byId.get('web-fetch-http')?.disabled, true)
   assert.equal(byId.get('web-search-deepseek')?.disabled, true)
+  assert.equal(byId.get('ui-settings-models')?.config?.credentialOnboarding, true)
+  assert.equal(byId.get('ui-settings-models')?.config?.welcomeNotice, false)
 })
 
 test('the product bundle inserts exactly the Marqdo rows and persona', () => {

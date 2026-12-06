@@ -198,6 +198,9 @@ export class ReaderService {
   /** Expand a View failure into a stable reader error. */
   #exportFailure(error: Error, anchor: string | null): ReaderError {
     const message = error.message.slice(0, 600)
+    if (/unexpected argument.*--embed|unknown option.*--embed|unrecognized.*--embed/i.test(message)) {
+      return new ReaderError(READER_ERROR.embedUnsupported, `installed View Tool does not support --embed; upgrade marqdo-view or switch to source view (${message})`)
+    }
     if (anchor !== null && /anchor|heading/i.test(message)) return new ReaderError(READER_ERROR.anchorMissing, message)
     if (/source.*sha|expect-source|digest/i.test(message)) return new ReaderError(READER_ERROR.sourceChanged, message)
     return new ReaderError(READER_ERROR.exportFailed, message)
@@ -345,7 +348,38 @@ export class ReaderService {
     if (info.size > 16 * 1024 * 1024) throw new ReaderError(READER_ERROR.packageInvalid, 'package file is too large')
     const canonical = await realpath(target).catch(() => undefined)
     if (canonical === undefined || !isWithin(await realpath(root), canonical)) throw new ReaderError(READER_ERROR.packageInvalid, 'package file resolves outside its root')
-    return { path, contentType: contentTypeOf(path), body: await readFile(canonical) }
+    const body = await readFile(canonical)
+    const declared = meta.files.find(file => file.path === path) ?? meta.assets.find(file => file.path === path)
+    if (declared !== undefined) {
+      const actualSha = digestBytes(body).slice('sha256:'.length)
+      if (actualSha !== declared.sha256) {
+        throw new ReaderError(READER_ERROR.packageInvalid, `cached package file digest mismatch: ${path}`)
+      }
+    }
+    return { path, contentType: contentTypeOf(path), body }
+  }
+
+  /**
+   * Check whether a cached package is still fresh against its current source.
+   * Returns `stale` if the source was modified or deleted after export.
+   */
+  async packageFreshness(id: string): Promise<{ readonly freshness: 'fresh' | 'stale' | 'missing'; readonly detail: string }> {
+    if (!/^[a-f0-9]{64}$/.test(id)) throw new ReaderError(READER_ERROR.packageInvalid, 'invalid reader package id')
+    const meta = await readJson<ReaderPackageMeta>(join(this.#layout.readerPackages, `${id}.json`)).catch(() => undefined)
+    if (meta === undefined) return { freshness: 'missing', detail: 'reader package is missing' }
+    try {
+      const current = await this.#source({
+        kind: meta.source.kind,
+        path: meta.source.relative,
+        ...(meta.source.collection === null ? {} : { collection: meta.source.collection }),
+      })
+      if (current.digest !== meta.source.digest) {
+        return { freshness: 'stale', detail: `source changed: now ${current.digest}` }
+      }
+      return { freshness: 'fresh', detail: 'source digest matches cached package' }
+    } catch {
+      return { freshness: 'stale', detail: 'source document is no longer available' }
+    }
   }
 
   /** Whether one package file identity is already cached. */

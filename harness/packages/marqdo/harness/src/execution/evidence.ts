@@ -132,16 +132,23 @@ export class EvidenceStore {
     if (current !== record.document_digest) {
       return { state: 'stale', detail: `source changed: now ${current}` }
     }
+    let currentLock: string | null = null
+    try {
+      currentLock = await digestFile(join(workspace, 'marqdo.lock'))
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+        return { state: 'stale', detail: 'project lock is unreadable' }
+      }
+    }
     if (record.lock_digest !== null) {
-      let currentLock: string
-      try {
-        currentLock = await digestFile(join(workspace, 'marqdo.lock'))
-      } catch {
+      if (currentLock === null) {
         return { state: 'stale', detail: 'project lock is missing' }
       }
       if (currentLock !== record.lock_digest) {
         return { state: 'stale', detail: `project lock changed: now ${currentLock}` }
       }
+    } else if (currentLock !== null) {
+      return { state: 'stale', detail: `project lock added: now ${currentLock}` }
     }
     return { state: 'fresh', detail: 'source, Analysis and project lock identities match' }
   }
@@ -152,5 +159,8 @@ export function renderValue(value: unknown): string | null {
   if (typeof value !== 'object' || value === null) return null
   const record = value as Record<string, unknown>
   if (typeof record.type === 'string' && typeof record.decimal === 'string') return record.decimal
+  if (record.type === 'float' && typeof record.value === 'number' && Number.isFinite(record.value)) {
+    return String(record.value)
+  }
   return null
 }

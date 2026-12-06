@@ -10,8 +10,11 @@
 
 import { readFileSync } from 'node:fs'
 
-/** The local Marqdo brand mark shared by the workbench and the shell. */
-export const BRAND_SVG = readFileSync(new URL('../../assets/marqdo.svg', import.meta.url))
+/** Local variants of the official Marqdo mark shared by the workbench and the shell. */
+export const BRAND_IMAGES = new Map([
+  ['/mqdh/brand-light.png', readFileSync(new URL('../../assets/marqdo-logo-black.png', import.meta.url))],
+  ['/mqdh/brand-dark.png', readFileSync(new URL('../../assets/marqdo-logo-white.png', import.meta.url))],
+])
 
 /** The workbench document. */
 export const APP_HTML = `<!doctype html>
@@ -20,13 +23,14 @@ export const APP_HTML = `<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Marqdo Harness</title>
-<link rel="icon" href="/mqdh/brand.svg" type="image/svg+xml">
+<link rel="icon" href="/mqdh/brand-light.png" type="image/png">
+<link rel="icon" href="/mqdh/brand-dark.png" type="image/png" media="(prefers-color-scheme: dark)">
 <link rel="stylesheet" href="/mqdh/app.css">
 <script type="module" src="/mqdh/app.js"></script>
 </head>
 <body__MQDH_EMBEDDED__>
 <header class="top">
-  <div class="brand"><img src="/mqdh/brand.svg" width="30" height="30" alt=""><strong>Marqdo Harness</strong><span class="sub">本地单用户工作台</span></div>
+  <div class="brand"><img src="/mqdh/brand-light.png" width="30" height="30" alt=""><strong>Marqdo Harness</strong><span class="sub">本地单用户工作台</span></div>
   <nav class="links">
     <a href="/">对话</a>
     <a href="/mqdh" aria-current="page">工作台</a>
@@ -294,8 +298,13 @@ a { color: var(--accent); }
   background: var(--surface);
 }
 .brand, .links { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+:root[data-mqdh-scheme="dark"] .brand img { content: url('/mqdh/brand-dark.png'); }
+@media (prefers-color-scheme: dark) {
+  :root:not([data-mqdh-scheme="light"]) .brand img { content: url('/mqdh/brand-dark.png'); }
+}
 body[data-embedded] > .top { display: none; }
 .brand .sub { color: var(--muted); }
+.bootstrap-progress { display: block; width: min(100%, 24rem); margin: .5rem 0; }
 .links a { text-decoration: none; }
 .links a[aria-current="page"] { border-bottom: 2px solid var(--accent); }
 
@@ -1219,12 +1228,25 @@ function renderBootstrap(state) {
   summary.append(el('p', { class: 'muted', text: state.environment ? ('环境 ' + state.environment.id + ' · CLI ' + state.environment.version + ' · Bundle ' + short(state.environment.bundle_digest, 40)) : '尚无可用运行时' }));
   if (state.runtime_channel === 'beta-fallback') summary.append(el('p', { class: 'muted', text: '稳定通道暂无发行，已使用 beta 运行时，证据中已标注。' }));
   if (state.last_error) summary.append(el('p', { class: 'error', text: state.last_error.code + '：' + state.last_error.message + (state.last_error.report_id ? ('（报告 ' + state.last_error.report_id + '）') : '') }));
+  const download = state.steps.find(step => step.id === 'download' && step.status === 'running');
+  if (state.status === 'running' && download) {
+    const bar = el('progress', { class: 'bootstrap-progress', 'aria-label': '运行时下载进度' });
+    if (download.transfer?.total > 0) {
+      bar.max = download.transfer.total;
+      bar.value = download.transfer.received;
+    }
+    summary.prepend(
+      el('p', { text: '正在下载运行时…' }),
+      bar,
+      el('p', { class: 'muted', text: download.detail || '正在等待发行源响应' }),
+    );
+  }
   const list = $('#bootstrap-steps');
   clear(list);
   for (const step of state.steps) {
     list.append(el('li', {},
       el('div', { class: 'row' }, el('strong', { text: step.title }), el('span', { class: 'badge' + (step.status === 'failed' ? ' warn' : ''), text: step.status })),
-      el('p', { class: 'muted', text: step.detail || '' })));
+      el('p', { class: 'muted', text: step.id === download?.id ? '' : step.detail || '' })));
   }
   if (state.status === 'running') setTimeout(loadBootstrap, 1200);
 }

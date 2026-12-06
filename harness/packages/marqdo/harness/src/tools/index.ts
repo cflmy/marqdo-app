@@ -182,10 +182,10 @@ export function createTools(ctx: Context, runtime: MdhRuntime): MdhToolDefinitio
       properties: { ok: { type: 'boolean' }, analysis_digest: { type: 'string' } },
       required: ['ok'],
     },
-    execute: async (raw) => {
+    execute: async (raw, exec) => {
       const args = raw as { path: string }
       try {
-        const checked = await runtime.check(args.path)
+        const checked = await runtime.check(args.path, { sessionId: exec.agent?.id ?? null })
         const diagnostics = checked.analysis.diagnostics.map(diagnostic => ({
           severity: diagnostic.severity, code: diagnostic.code, message: diagnostic.message,
           line: diagnostic.line, column: diagnostic.column,
@@ -253,9 +253,10 @@ export function createTools(ctx: Context, runtime: MdhRuntime): MdhToolDefinitio
         grants?: Record<string, unknown>
       }
       const grants = args.grants ?? {}
+      const sessionId = exec.agent?.id ?? null
       let checked: CheckedDocument
       try {
-        checked = await runtime.check(args.path)
+        checked = await runtime.check(args.path, { sessionId })
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error)
         await runtime.diagnostics.capture({
@@ -297,6 +298,7 @@ export function createTools(ctx: Context, runtime: MdhRuntime): MdhToolDefinitio
             foreign: grants.foreign === true,
           },
           checked,
+          sessionId,
         })
         const observation = result.executed.observation
         const ok = observation.status === 'completed' && observation.violations.length === 0

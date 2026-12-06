@@ -20,8 +20,9 @@ import { discoverRelease } from '../ecosystem/sources.ts'
 import { parseSourceConfig } from '../market/config.ts'
 import { MarketError } from '../market/errors.ts'
 import { ReaderError } from '../reader/errors.ts'
+import { ScopeError } from '../execution/scope.ts'
 import { runProcess } from '../core/process.ts'
-import { APP_CSS, APP_HTML, BRAND_SVG, APP_JS } from './assets.ts'
+import { APP_CSS, APP_HTML, BRAND_IMAGES, APP_JS } from './assets.ts'
 import { isLoopbackAuthority, isTrustedAuthority } from './trust.ts'
 
 /** Stable Cordis plugin name. */
@@ -141,14 +142,15 @@ function registerRoutes(
         res.end(req.method === 'HEAD' ? undefined : html)
         return
       }
-      if (pathname === '/mqdh/brand.svg' && (req.method === 'GET' || req.method === 'HEAD')) {
+      const brand = BRAND_IMAGES.get(pathname)
+      if (brand !== undefined && (req.method === 'GET' || req.method === 'HEAD')) {
         res.writeHead(200, {
-          'content-type': 'image/svg+xml',
-          'content-length': BRAND_SVG.length,
+          'content-type': 'image/png',
+          'content-length': brand.length,
           'x-content-type-options': 'nosniff',
           'cache-control': 'no-cache',
         })
-        res.end(req.method === 'HEAD' ? undefined : BRAND_SVG)
+        res.end(req.method === 'HEAD' ? undefined : brand)
         return
       }
       if (pathname === '/mqdh/app.css' && req.method === 'GET') {
@@ -169,6 +171,7 @@ function registerRoutes(
       if (error instanceof HttpError) { json(res, error.status, { error: error.message }); return }
       if (error instanceof MarketError) { json(res, 409, { error: error.message, code: error.code }); return }
       if (error instanceof ReaderError) { json(res, 409, { error: error.message, code: error.code }); return }
+      if (error instanceof ScopeError) { json(res, 409, { error: error.message, code: error.code }); return }
       const message = error instanceof Error ? error.message : String(error)
       const path = req.url ?? ''
       const area: DiagnosticArea = path.startsWith('/mqdh/api/knowledge') ? 'knowledge'
@@ -625,8 +628,52 @@ async function handleApi(
     json(res, 200, await runtime.ecosystem.cleanup())
     return
   }
+  if (path === '/ecosystem/pins' && method === 'GET') {
+    json(res, 200, { pins: await runtime.ecosystem.sessionPins() })
+    return
+  }
+  if (path === '/ecosystem/pins' && method === 'POST') {
+    const body = await readJson(req)
+    if (body.confirm !== true) throw new HttpError(400, 'pinning a session environment requires explicit confirmation')
+    const sessionId = stringField(body, 'session_id')
+    const environmentId = typeof body.environment_id === 'string' && body.environment_id.trim() !== ''
+      ? body.environment_id.trim()
+      : undefined
+    const pin = await runtime.ecosystem.pinSession(sessionId, {
+      ...(environmentId === undefined ? {} : { environmentId }),
+    })
+    json(res, 200, { pin })
+    return
+  }
+  if (path === '/ecosystem/pins/release' && method === 'POST') {
+    const body = await readJson(req)
+    if (body.confirm !== true) throw new HttpError(400, 'releasing a session environment pin requires explicit confirmation')
+    const sessionId = stringField(body, 'session_id')
+    json(res, 200, await runtime.ecosystem.releaseSession(sessionId))
+    return
+  }
   if (path === '/runs' && method === 'GET') {
     json(res, 200, { runs: await runtime.evidence.list(runtime.workspace, 50) })
+    return
+  }
+  if (path === '/scopes' && method === 'GET') {
+    const sessionId = url.searchParams.get('session_id') ?? undefined
+    json(res, 200, {
+      scopes: await runtime.scopes.list({
+        ...(sessionId === undefined || sessionId === '' ? {} : { sessionId }),
+      }),
+    })
+    return
+  }
+  const scopeCloseMatch = /^\/scopes\/([A-Za-z0-9._-]+)\/close$/.exec(path)
+  if (scopeCloseMatch && method === 'POST') {
+    const stepId = scopeCloseMatch[1]
+    if (stepId === undefined) throw new HttpError(400, 'missing step id')
+    const body = await readJson(req)
+    if (body.confirm !== true) throw new HttpError(400, 'closing a scoped step requires explicit confirmation')
+    const status = body.status === 'completed' ? 'completed' : 'cancelled'
+    const reason = typeof body.reason === 'string' ? body.reason : undefined
+    json(res, 200, { scope: await runtime.scopes.close(stepId, status, reason) })
     return
   }
   const candidateMatch = /^\/runs\/([A-Za-z0-9._-]+)\/candidate$/.exec(path)
@@ -737,6 +784,31 @@ async function handleApi(
     const body = await readJson(req)
     if (body.confirm !== true) throw new HttpError(400, 'rollback requires explicit confirmation')
     json(res, 200, await runtime.updater.rollback({ confirm: true }))
+    return
+  }
+  if (path === '/update/reconcile' && method === 'POST') {
+    const body = await readJson(req)
+    let channel: 'stable' | 'beta' | undefined
+    if (body.channel !== undefined) {
+      if (body.channel !== 'stable' && body.channel !== 'beta') throw new HttpError(400, 'channel must be stable or beta')
+      channel = body.channel
+    }
+    json(res, 200, await runtime.updater.reconcile({
+      ...(body.check === true ? { check: true } : {}),
+      ...(channel === undefined ? {} : { channel }),
+      ...(body.force === true ? { force: true } : {}),
+    }))
+    return
+  }
+  if (path === '/update/notification' && method === 'POST') {
+    const body = await readJson(req)
+    const status = body.status
+    if (status !== 'seen' && status !== 'dismissed') throw new HttpError(400, 'status must be seen or dismissed')
+    const id = typeof body.id === 'string' && body.id.trim() !== '' ? body.id.trim() : undefined
+    json(res, 200, await runtime.updater.acknowledgeNotification({
+      status,
+      ...(id === undefined ? {} : { id }),
+    }))
     return
   }
   if (path === '/network' && method === 'GET') {

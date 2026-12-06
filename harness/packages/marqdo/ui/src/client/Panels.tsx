@@ -7,7 +7,10 @@ import type { ThemeSnapshot } from '@deepseek-ai/dsh-client-ui-theme/client'
 import css from './Panels.module.css'
 
 /** Same-origin artwork used on the workbench and the shell. */
-export const BRAND_ICON = '/mqdh/brand.svg'
+export const BRAND_ICON = {
+  light: '/mqdh/brand-light.png',
+  dark: '/mqdh/brand-dark.png',
+}
 
 /**
  * Brand artwork in the dimensions supplied by each slot.
@@ -15,7 +18,7 @@ export const BRAND_ICON = '/mqdh/brand.svg'
  * @returns Decorative Marqdo mark.
  */
 export function MarqdoMark({ size, className }: HeroBrandMarkOwnerProps) {
-  return <img className={className} src={BRAND_ICON} width={size} height={size} alt="" />
+  return <img className={className ? `${className} ${css.brandMark}` : css.brandMark} src={BRAND_ICON.light} width={size} height={size} alt="" />
 }
 
 /** Wordmark in the expanded sidebar. */

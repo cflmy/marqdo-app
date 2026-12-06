@@ -11,12 +11,25 @@
   main { max-width: 32rem; padding: 2rem; text-align: center; }
   h1 { font-size: 1.25rem; margin: 0 0 .5rem; }
   p { margin: 0; opacity: .72; }
+  progress { width: 100%; margin: 1rem 0 .25rem; accent-color: Highlight; }
+  #failure { margin-top: 1rem; overflow-wrap: anywhere; }
+  #retry { margin-top: 1rem; padding: .4rem .8rem; }
 </style>
+<script src="startup.js" defer></script>
 </head>
 <body>
 <main>
   <h1>MQDH 正在启动工作台…</h1>
-  <p id="status">首次启动会下载并校验 MQDH 与 Marqdo 运行依赖，请保持网络连接。本地服务就绪后会自动打开。若长时间无响应，请退出后重新打开，或查看用户数据目录下的 logs/mqdh-desktop.log。</p>
+  <p id="status" role="status">正在准备运行环境…</p>
+  <div id="transfer" hidden>
+    <progress id="progress" aria-label="MQDH 运行依赖下载"></progress>
+    <p id="bytes"></p>
+  </div>
+  <div id="failure" role="alert" hidden>
+    <p id="detail"></p>
+    <p>诊断日志位于用户数据目录的 logs/mqdh-desktop.log。</p>
+    <button id="retry" type="button">重试启动</button>
+  </div>
 </main>
 </body>
 </html>
