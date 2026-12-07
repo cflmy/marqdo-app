@@ -530,15 +530,18 @@ function materializeAppTree(repoRoot, appDir, target, sourceSha, includePortable
   //    Precompile @marqdo/mqdh-harness and @marqdo/mqdh-bundle via tsdown into
   //    minimal ESM lib/*.mjs when tsdown is available so the desktop runtime
   //    avoids per-file Node TypeScript stripping on every startup.
-  const tsdownBin = join(repoRoot, 'node_modules', '.bin', process.platform === 'win32' ? 'tsdown.cmd' : 'tsdown')
-  const precompiledMarqdo = existsSync(tsdownBin)
+  // Invoke tsdown's ESM entrypoint via Node directly so Windows Node 24 never
+  // hits CVE-2024-27980 EINVAL on `.cmd` shims.
+  const tsdownScript = join(repoRoot, 'node_modules', 'tsdown', 'dist', 'run.mjs')
+  const precompiledMarqdo = existsSync(tsdownScript)
   if (precompiledMarqdo) {
     const harnessDest = join(appDir, 'packages', 'marqdo', 'harness')
     const bundleDest = join(appDir, 'packages', 'marqdo', 'bundle')
     mkdirSync(join(harnessDest, 'lib'), { recursive: true })
     mkdirSync(join(bundleDest, 'lib'), { recursive: true })
 
-    execFileSync(tsdownBin, [
+    execFileSync(process.execPath, [
+      tsdownScript,
       join(repoRoot, 'packages', 'marqdo', 'harness', 'src', 'index.ts'),
       join(repoRoot, 'packages', 'marqdo', 'harness', 'src', 'web', 'index.ts'),
       join(repoRoot, 'packages', 'marqdo', 'harness', 'src', 'cli', 'main.ts'),
@@ -590,7 +593,8 @@ function materializeAppTree(repoRoot, appDir, target, sourceSha, includePortable
       },
     }, null, 2)}\n`)
 
-    execFileSync(tsdownBin, [
+    execFileSync(process.execPath, [
+      tsdownScript,
       join(repoRoot, 'packages', 'marqdo', 'bundle', 'src', 'index.ts'),
       '--no-config',
       '--out-dir', join(bundleDest, 'lib'),
