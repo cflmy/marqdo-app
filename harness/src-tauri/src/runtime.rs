@@ -552,6 +552,26 @@ fn download_and_verify_archive(
     Ok(())
 }
 
+fn tar_command() -> Command {
+    #[cfg(windows)]
+    {
+        // Always prefer Windows' native System32\tar.exe (bsdtar with liblzma) over any
+        // GNU tar on PATH (such as Git Bash's /usr/bin/tar.exe), which misinterprets
+        // Windows drive letters like `D:\...` as remote SSH hosts unless `--force-local` is passed.
+        if let Some(system_root) = std::env::var_os("SystemRoot") {
+            let bsdtar = PathBuf::from(system_root).join("System32").join("tar.exe");
+            if bsdtar.is_file() {
+                return Command::new(bsdtar);
+            }
+        }
+        Command::new("tar.exe")
+    }
+    #[cfg(not(windows))]
+    {
+        Command::new("tar")
+    }
+}
+
 /// Count real entries in a tar, tar.gz, tar.xz or tar.zst archive so extraction
 /// can report a verified denominator; returns `None` when counting fails so
 /// callers fall back to an indeterminate progress bar instead of guessing.
@@ -564,7 +584,7 @@ fn count_archive_entries(archive: &Path) -> Option<u64> {
     let is_zst = n >= 4 && magic[0..4] == [0x28, 0xb5, 0x2f, 0xfd];
 
     if is_xz || is_zst {
-        let mut cmd = Command::new("tar");
+        let mut cmd = tar_command();
         cmd.arg("-tf")
             .arg(archive)
             .stdin(Stdio::null())
@@ -634,7 +654,7 @@ fn extract_runtime_archive(
         "extract", label, "items", 0, total,
     ));
 
-    let mut tar_cmd = Command::new("tar");
+    let mut tar_cmd = tar_command();
     tar_cmd
         .arg("-xvf")
         .arg(archive)
