@@ -49,7 +49,10 @@ $tauriConfig = Join-Path $runnerTemp 'mqdh-tauri-config.json'
 Set-Content -Path $tauriConfig -Value ("{`"version`":`"$version`"}") -Encoding utf8NoBOM
 tauri build --bundles nsis --config $tauriConfig
 if ($LASTEXITCODE -ne 0) { throw "NSIS build failed: $LASTEXITCODE" }
-$setup = Get-ChildItem src-tauri/target/release/bundle/nsis -Filter '*.exe' | Select-Object -First 1
+# A reused build tree can hold installers from other product versions. Select
+# the one this build just produced; an older package must never be published
+# under the current version name (marqdo-app-harness#57).
+$setup = Get-ChildItem src-tauri/target/release/bundle/nsis -Filter "*$version*setup.exe" | Select-Object -First 1
 if (-not $setup) { throw 'NSIS installer was not produced' }
 New-Item -ItemType Directory -Force .ci | Out-Null
 $final = ".ci/mqdh-$version-windows-x86_64-setup.exe"

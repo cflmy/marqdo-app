@@ -64,11 +64,11 @@ const SOURCE_ROOT = /^<svg[^>]*>/u
 /** Source definitions element, including attributes preserved during clip insertion. */
 const SOURCE_DEFINITIONS = /<defs(?:\s[^>]*)?>/u
 
-/** The tile group's drop shadow; stripped because a launcher icon has no window around it. */
-const TILE_SHADOW_GROUP = '<g filter="url(#filter0_d_1637_371)">'
+/** The tile group's outer wrapper; stripped or clipped for launcher icons. */
+const TILE_SHADOW_GROUP = '<g id="marqdo-tile-shadow">'
 
-/** The whale group inside the tile; the only element a maskable icon scales. */
-const TILE_ARTWORK_GROUP = '<g filter="url(#filter1_ddi_1637_371)">'
+/** The Marqdo mark group inside the tile; the only element a maskable icon scales. */
+const TILE_ARTWORK_GROUP = '<g id="marqdo-tile-artwork">'
 
 /** One committed install icon: the manifest or link member it serves and its edge in pixels. */
 export interface AppIconVariant {

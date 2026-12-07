@@ -109,6 +109,25 @@ MQDH-<version>-win-x64.zip
 - `channel`：版本含 prerelease 后缀即 `beta`，否则 `stable`；应用更新不跨通道自动切换。
 - 应用发布名、包名、发行地址与 DeepSeek 官方 DSH 完全分离。
 
+## 3.1 分层运行时下载、镜像就绪与诊断（#57）
+
+安装器内嵌 `src-tauri/runtime-dependency.json`（`schemaVersion: 2`），声明应用层与 Node 运行时层的 `tag`、`target`、GitHub 原始 URL、可信镜像列表、精确字节数与 SHA-256。可信源只有官方 GitHub Releases、官方 S3 国内镜像与官方 Gitee Releases（同一 tag 下同字节附件，单附件超过 Gitee 100 MiB 上限时该层不生成 Gitee 候选）。候选路径必须指向同一个 `<tag>/<basename>`；新描述符还会交叉校验层角色前缀、target 与摘要命名。运行时只按这份描述符下载，全部候选共用同一摘要与字节数，摘要或长度不符即 fail-closed，不激活坏包。
+
+构建脚本 `scripts/tauri/runtime-dependency.mjs` 在写入描述符前先由 `scripts/tauri/runtime-mirror-contract.mjs` 校验描述符与产物清单一致，并输出 `MARQDO_CI_OUT/runtime-mirrors-<target>.json`。该清单是发布与镜像的交接输入：逐层列出不可变 basename、字节数、SHA-256 与 GitHub/S3/Gitee 候选 URL，发布和镜像流程不需要另建命名规则。
+
+发布完成后必须对描述符指向的实际资产做匿名回读，再记录镜像就绪：
+
+```sh
+node scripts/tauri/verify-runtime-mirrors.mjs \
+  --inventory .ci/runtime-mirrors-<target>.json \
+  --release-json <GitHub Release API 响应>.json \
+  --out .ci/runtime-mirror-readiness-<target>.json
+```
+
+门禁逐源执行匿名完整 HTTPS GET 并按清单校验字节数与 SHA-256，同时用 Release API 的大小与 `digest` 校验已发布资产。`http-404`、`timeout`、`size-mismatch`、`digest-mismatch` 分别记录；只有每个应存在来源都回读通过、且 Release 资产与构建清单一致时 `status` 才为 `ready`。镜像缺失时以 `--allow-missing` 写出 `not-ready` 报告；按同一字节幂等补发后重跑即可，无需清理用户数据。GitHub 独立发行、国内镜像就绪与根接受/推荐是三个独立事实，不得互相推导。
+
+启动下载失败时，`MQDH_HOME/logs/mqdh-desktop.log` 按“层角色、发行 tag、target、资源文件名、候选来源、HTTP 状态与失败类型”记录逐源结果；启动错误汇总各源类型（如 `github: timeout, s3: http-404`），并在写日志前脱敏 token、签名重定向参数与本机路径。失败不会激活未校验的包，上一可用组合与 `MQDH_HOME` 用户数据保留，可在「首次启动」页重试。
+
 ## 4. 更新
 
 ```sh

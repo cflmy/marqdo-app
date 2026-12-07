@@ -53,7 +53,10 @@ else
     signed=0
     echo "build-macos: no Developer ID credentials; building explicitly unsigned" >&2
 fi
-dmg="$(find src-tauri/target/"$target"/release/bundle/dmg -maxdepth 1 -name '*.dmg' | head -1)"
+# A reused build tree can hold installers from other product versions. Select
+# the one this build just produced; an older package must never be published
+# under the current version name (marqdo-app-harness#57).
+dmg="$(find src-tauri/target/"$target"/release/bundle/dmg -maxdepth 1 -name "*_${version}_*.dmg" -print -quit)"
 test -n "$dmg"
 final="$out/mqdh-${version}-macos-aarch64.dmg"
 cp "$dmg" "$final"

@@ -1,6 +1,6 @@
 {
   "name": "@marqdo/mqdh-harness",
-  "version": "3.1.0-beta.6",
+  "version": "3.1.0-beta.7",
   "description": "Marqdo Harness product services: ecosystem transactions, document-native execution, private knowledge and the /mqdh workbench",
   "private": true,
   "type": "module",

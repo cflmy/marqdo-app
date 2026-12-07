@@ -137,7 +137,7 @@ fn is_secret_delimiter(character: char) -> bool {
 }
 
 fn redact_key_values(input: &str) -> String {
-    const KEYS: [&str; 11] = [
+    const KEYS: [&str; 14] = [
         "access_token=",
         "refresh_token=",
         "client_secret=",
@@ -149,6 +149,10 @@ fn redact_key_values(input: &str) -> String {
         "state=",
         "code=",
         "key=",
+        // Signed object-storage redirect parameters: never persist them.
+        "x-amz-signature=",
+        "x-amz-credential=",
+        "x-amz-security-token=",
     ];
     let mut output = String::with_capacity(input.len());
     let mut cursor = 0;
@@ -248,6 +252,28 @@ fn redact(line: &str) -> String {
     redact_bearer_and_api_keys(&redact_key_values(line))
 }
 
+/// Replace the resolved user data directory with a stable marker so a log line
+/// never carries a local username or home layout. Both the display form and a
+/// canonicalized form are replaced; the canonical path helps when a diagnostic
+/// echoes a symlink-resolved location.
+fn redact_paths(line: &str, home: &Path) -> String {
+    let mut output = line.to_string();
+    let mut values = vec![home.display().to_string()];
+    if let Ok(canonical) = home.canonicalize() {
+        let canonical = canonical.display().to_string();
+        if canonical != values[0] {
+            values.push(canonical);
+        }
+    }
+    for value in values {
+        if value.is_empty() || value == "/" || value == "\\" {
+            continue;
+        }
+        output = output.replace(&value, "<MQDH_HOME>");
+    }
+    output
+}
+
 /// Append one line to the shell log; never fail startup because logging failed.
 fn log_line(home: &Path, message: &str) {
     let directory = home.join("logs");
@@ -258,7 +284,7 @@ fn log_line(home: &Path, message: &str) {
         "{} {} {}\n",
         chrono_like_now(),
         if SOURCE_SHA.is_empty() { "-" } else { SOURCE_SHA },
-        redact(message)
+        redact_paths(&redact(message), home)
     );
     if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(directory.join("mqdh-desktop.log")) {
         let _ = file.write_all(line.as_bytes());
@@ -738,7 +764,7 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{extract_url, is_allowed_navigation, is_external_web_url, redact};
+    use super::{extract_url, is_allowed_navigation, is_external_web_url, redact, redact_paths};
     use tauri::Url;
 
     #[test]
@@ -766,6 +792,29 @@ mod tests {
 
         let bare_key = redact("rejected sk-live1234567890 in body");
         assert_eq!(bare_key, "rejected sk-<redacted> in body");
+
+        let signed = redact(
+            "redirect: https://s3.cflmy.cn/x?X-Amz-Signature=abc123&X-Amz-Credential=cred456&X-Amz-Security-Token=tok789",
+        );
+        assert_eq!(
+            signed,
+            "redirect: https://s3.cflmy.cn/x?X-Amz-Signature=<redacted>&X-Amz-Credential=<redacted>&X-Amz-Security-Token=<redacted>"
+        );
+    }
+
+    #[test]
+    fn redacts_the_resolved_home_directory_from_diagnostics() {
+        let home = std::env::temp_dir().join("mqdh-redact-home");
+        let line = format!(
+            "runtime: cannot read {}/runtime/mqdh-x/payload.tar.gz",
+            home.display()
+        );
+        let redacted = redact_paths(&line, &home);
+        assert!(redacted.contains("<MQDH_HOME>/runtime/mqdh-x/payload.tar.gz"));
+        assert!(!redacted.contains(&home.display().to_string()));
+        // A different path that merely shares a prefix must not be mangled.
+        let sibling = format!("{}-other/file", home.display());
+        assert!(redact_paths(&sibling, &home).contains("-other/file"));
     }
 
     #[test]

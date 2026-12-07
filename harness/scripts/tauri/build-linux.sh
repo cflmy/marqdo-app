@@ -51,7 +51,10 @@ else
 fi
 tauri build --bundles deb --config "{\"version\":\"$version\"}"
 
-deb="$(find src-tauri/target/release/bundle/deb -maxdepth 1 -name '*.deb' | head -1)"
+# A reused build tree can hold installers from other product versions. Select
+# the one this build just produced; an older package must never be published
+# under the current version name (marqdo-app-harness#57).
+deb="$(find src-tauri/target/release/bundle/deb -maxdepth 1 -name "MQDH_${version}_*.deb" -print -quit)"
 test -n "$deb"
 final="$out/mqdh-${version}-linux-x86_64.deb"
 cp "$deb" "$final"
