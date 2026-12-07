@@ -17,8 +17,22 @@ if [ ! -f "$archive" ]; then
     MQDH_PACKAGE_WORK="${MQDH_PACKAGE_WORK:-/tmp/mqdh-package}" bash scripts/package.sh
 fi
 test -f "$archive"
-node scripts/tauri/runtime-dependency.mjs "$archive" "$target"
-runtime_archive="$(cat "$out/runtime-dependency-$target.txt")"
+
+MQDH_STAGE_TARGET="$target" bash scripts/tauri/stage-tree.sh
+stage_json="$out/runtime-stage-$target.json"
+app_stage="$(node -e 'const r=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); console.log(r.app.path)' "$stage_json")"
+node_stage="$(node -e 'const r=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); console.log(r.node.path)' "$stage_json")"
+node_ver="$(node -e 'const r=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); console.log(r.nodeVersion)' "$stage_json")"
+
+node scripts/tauri/runtime-dependency.mjs \
+    --app "$app_stage" \
+    --node "$node_stage" \
+    --node-version "$node_ver" \
+    --target "$target"
+dep_json="$out/runtime-dependency-$target.json"
+app_archive="$(node -e 'const r=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); console.log(r.app.archive)' "$dep_json")"
+node_archive="$(node -e 'const r=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); console.log(r.node.archive)' "$dep_json")"
+node scripts/tauri/verify-runtime-budget.mjs "$app_archive" "$node_archive" --out "$out/runtime-budget-$target.json"
 
 if [ ! -f src-tauri/icons/icon.ico ] || [ ! -f src-tauri/icons/icon.icns ]; then
     tauri icon src-tauri/icons/icon.png --output src-tauri/icons >/dev/null
@@ -62,8 +76,9 @@ fi
 test -x "$binary"
 "$binary" --version | grep -F -- "$version"
 smoke_home="$smoke/MQDH Home"
-MQDH_HOME="$smoke_home" MQDH_TAURI_RUNTIME_ARCHIVE="$runtime_archive" "$binary" --smoke
-# Seed user config and private knowledge to prove overwrite upgrade & uninstall preserve MQDH_HOME.
+MQDH_HOME="$smoke_home" MQDH_TAURI_APP_ARCHIVE="$app_archive" MQDH_TAURI_NODE_ARCHIVE="$node_archive" "$binary" --smoke
+# Seed user config and private knowledge to prove overwrite upgrade & uninstall preserve MQDH_HOME
+# and reuse the cached Node runtime layer without re-supplying MQDH_TAURI_NODE_ARCHIVE.
 mkdir -p "$smoke_home/config" "$smoke_home/knowledge/sources"
 printf '{"sentinel":"preserve-linux"}\n' > "$smoke_home/config/user-sentinel.json"
 printf '# Private Note\n' > "$smoke_home/knowledge/sources/sentinel.md"
@@ -71,7 +86,7 @@ if [ "${MQDH_CI_PROVIDER:-}" = "github-actions" ]; then
     echo "build-linux: overwrite upgrade"
     sudo dpkg -i "$final"
     "$binary" --version | grep -F -- "$version"
-    MQDH_HOME="$smoke_home" MQDH_TAURI_RUNTIME_ARCHIVE="$runtime_archive" "$binary" --smoke
+    MQDH_HOME="$smoke_home" MQDH_TAURI_APP_ARCHIVE="$app_archive" "$binary" --smoke
     grep -Fx '{"sentinel":"preserve-linux"}' "$smoke_home/config/user-sentinel.json"
     grep -Fx '# Private Note' "$smoke_home/knowledge/sources/sentinel.md"
     sudo dpkg -r "$package"

@@ -1,12 +1,9 @@
 #!/usr/bin/env bash
-# Build one Marqdo Harness release archive and verify it from a cold extract.
+# Build one slim Marqdo Harness release archive and verify it from a cold extract.
 #
-# The archive is a portable prebuilt tree: the forked DSH source, production
-# node_modules and built artifacts, an optional bundled Node runtime, the
-# `mqdh` launcher and `install.sh`. It contains no Marqdo CLI/stdlib/ext/tool
-# implementation; those are installed from trusted releases into MQDH_HOME.
-# The release manifest, sidecar digest and optional signature are produced by
-# scripts/release-manifest.ts so the archive itself stays content-only.
+# Uses the unified minimal production closure stager (scripts/tauri/stage-runtime.mjs)
+# instead of tarring the full monorepo, enforces the <=95 MiB size budget and
+# forbidden-package scan, and cold-install verifies the result.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -15,9 +12,8 @@ out="${MARQDO_CI_OUT:-$root/.ci}"
 mkdir -p "$out"
 work_root="${MQDH_PACKAGE_WORK:-${TMPDIR:-/tmp}}"
 mkdir -p "$work_root"
-stage="$(mktemp -d "$work_root/mqdh-package.XXXXXX")"
 verify="$(mktemp -d "$work_root/mqdh-cold.XXXXXX")"
-trap 'rm -rf "$stage" "$verify"' EXIT
+trap 'rm -rf "$verify"' EXIT
 
 test -f apps/cli/lib/bin.js || { echo "build artifacts missing; run pnpm run build" >&2; exit 1; }
 test -f apps/web/dist/index.html || { echo "web build missing; run pnpm run build" >&2; exit 1; }
@@ -26,43 +22,21 @@ version="$(sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' packages/marqdo/harness/p
 test -n "$version" || { echo "cannot read the product version" >&2; exit 1; }
 target="x86_64-unknown-linux-gnu"
 name="marqdo-harness-$version-$target"
-app="$stage/$name"
-mkdir -p "$app"
-
-# Copy the prebuilt tree without VCS data or local scratch.
-tar -C "$root" -cf - \
-    --exclude=.git --exclude=.ci --exclude=.integration-work --exclude=.issue-work \
-    --exclude=.app-verify --exclude=.dsh-build --exclude=.scratch --exclude=.build \
-    --exclude=src-tauri/target --exclude=src-tauri/resources --exclude=src-tauri/runtime-dependency.json \
-    --exclude=node_modules/.cache --exclude='*.log' --exclude='*.tsbuildinfo' . | tar -C "$app" -xf -
-
 source_sha="${MQDH_SOURCE_SHA:-$(git rev-parse HEAD)}"
 case "$source_sha" in *[!0-9a-f]*|'') echo "invalid MQDH_SOURCE_SHA: $source_sha" >&2; exit 1;; esac
 [ "${#source_sha}" = 40 ] || { echo "MQDH_SOURCE_SHA must be 40 hex" >&2; exit 1; }
-printf '%s\n' "$source_sha" > "$app/SOURCE_SHA"
-
-if [ "${MQDH_BUNDLE_NODE:-1}" = "1" ]; then
-    mkdir -p "$app/runtime"
-    cp -L "$(command -v node)" "$app/runtime/node"
-    chmod 755 "$app/runtime/node"
-    "$app/runtime/node" --version > "$app/runtime/VERSION"
-fi
-
-cat > "$app/mqdh" <<'SH'
-#!/usr/bin/env bash
-set -euo pipefail
-here="$(cd "$(dirname "$0")" && pwd)"
-if [ -x "$here/runtime/node" ]; then
-    exec "$here/runtime/node" "$here/scripts/mqdh.mjs" "$@"
-fi
-exec node "$here/scripts/mqdh.mjs" "$@"
-SH
-chmod 755 "$app/mqdh"
-cp scripts/install.sh "$app/install.sh"
-chmod 755 "$app/install.sh"
 
 archive="$out/$name.tar.gz"
-tar -czf "$archive" -C "$stage" "$name"
+node scripts/tauri/stage-runtime.mjs \
+    --mode combined \
+    --format gz \
+    --target "$target" \
+    --out "$out" \
+    --combined-out "$archive" \
+    --bundle-node "${MQDH_BUNDLE_NODE:-1}" \
+    --source-sha "$source_sha"
+
+node scripts/tauri/verify-runtime-budget.mjs "$archive" --out "$out/package-budget.json"
 sha256sum "$archive" | tee "$out/$name.tar.gz.sha256"
 
 # Release identity: manifest, sidecar and optional Ed25519 signature.

@@ -98,6 +98,7 @@ test('all three native platform build scripts verify overwrite upgrade and MQDH_
     assert.match(content, /overwrite upgrade/i, `${name} build script must test overwrite upgrade`)
     assert.match(content, /user-sentinel\.json/, `${name} build script must verify user config preservation`)
     assert.match(content, /sentinel\.md/, `${name} build script must verify private knowledge preservation`)
+    assert.match(content, /verify-runtime-budget\.mjs/, `${name} build script must enforce the runtime size/content budget`)
   }
   // Windows staging script must explicitly enforce zero reparse points.
   assert.match(stageWin, /ReparsePoint/i)

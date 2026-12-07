@@ -69,6 +69,8 @@ test('default policy admits only the release authority and refuses private desti
   assert.equal(classifyUrl(new URL('https://git.cflmy.cn/x'), 'release', config).allowed, true)
   assert.equal(classifyUrl(new URL('https://gitee.com/cflmy/marqdo-cli/releases/download/v3.1.0-beta.1/x.zip'), 'release', config).allowed, true)
   assert.equal(classifyUrl(new URL('https://foruda.gitee.com/attach_file/123/x.zip'), 'release', config).allowed, true)
+  assert.equal(classifyUrl(new URL('https://s3.cflmy.cn/marqdo/releases/mqdh/mqdh-v3.1.0-beta.4/x.tar.xz'), 'release', config).allowed, true)
+  assert.equal(classifyUrl(new URL('https://s3.cflmy.cn/marqdo/releases/mqdh/mqdh-v3.1.0-beta.4/x.tar.xz'), 'model', config).allowed, false)
   assert.equal(classifyUrl(new URL('https://gitee.com/cflmy/marqdo-cli/releases/download/v3.1.0-beta.1/x.zip'), 'model', config).allowed, false)
   assert.equal(classifyUrl(new URL('https://evil.example/x'), 'release', config).allowed, false)
   assert.equal(classifyUrl(new URL('https://git.cflmy.cn/x'), 'issue', config).allowed, true)

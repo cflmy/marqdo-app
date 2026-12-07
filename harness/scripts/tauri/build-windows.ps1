@@ -24,13 +24,18 @@ if ($LASTEXITCODE -ne 0) { throw "workspace dependency install failed: $LASTEXIT
 $env:DSH_CLIENT_TITLE = if ($env:DSH_CLIENT_TITLE) { $env:DSH_CLIENT_TITLE } else { 'Marqdo Harness' }
 pnpm run build:artifacts
 if ($LASTEXITCODE -ne 0) { throw "workspace build failed: $LASTEXITCODE" }
+$target = 'x86_64-pc-windows-msvc'
+$out = if ($env:MARQDO_CI_OUT) { $env:MARQDO_CI_OUT } else { '.ci' }
 & pwsh -NoProfile -File scripts/tauri/stage-tree-windows.ps1
 if ($LASTEXITCODE -ne 0) { throw "Windows runtime staging failed: $LASTEXITCODE" }
-$target = 'x86_64-pc-windows-msvc'
-node scripts/tauri/runtime-dependency.mjs src-tauri/resources/mqdh-runtime.archive $target
+$stageJson = Get-Content (Join-Path $out "runtime-stage-$target.json") -Raw | ConvertFrom-Json
+node scripts/tauri/runtime-dependency.mjs --app $stageJson.app.path --node $stageJson.node.path --node-version $stageJson.nodeVersion --target $target
 if ($LASTEXITCODE -ne 0) { throw "Windows runtime descriptor failed: $LASTEXITCODE" }
-$out = if ($env:MARQDO_CI_OUT) { $env:MARQDO_CI_OUT } else { '.ci' }
-$runtimeArchive = (Get-Content (Join-Path $out "runtime-dependency-$target.txt") -Raw).Trim()
+$depJson = Get-Content (Join-Path $out "runtime-dependency-$target.json") -Raw | ConvertFrom-Json
+$appArchive = $depJson.app.archive
+$nodeArchive = $depJson.node.archive
+node scripts/tauri/verify-runtime-budget.mjs $appArchive $nodeArchive --out (Join-Path $out "runtime-budget-$target.json")
+if ($LASTEXITCODE -ne 0) { throw "Windows runtime budget check failed: $LASTEXITCODE" }
 Remove-Item -Recurse -Force src-tauri/resources -ErrorAction SilentlyContinue
 # The staged runtime archive is distributed separately;
 # dropping the install tree keeps the 2-core runner inside its disk budget.
@@ -78,7 +83,8 @@ if ($versionProcess.ExitCode -ne 0) { throw "installed --version failed: $($vers
 Write-Output "build-windows: installed version command passed"
 $smokeHome = Join-Path $runnerTemp ("MQDH Smoke " + [guid]::NewGuid().ToString('N').Substring(0, 8))
 $env:MQDH_HOME = $smokeHome
-$env:MQDH_TAURI_RUNTIME_ARCHIVE = $runtimeArchive
+$env:MQDH_TAURI_APP_ARCHIVE = $appArchive
+$env:MQDH_TAURI_NODE_ARCHIVE = $nodeArchive
 $smoke = Start-Process -FilePath $installed -ArgumentList '--smoke' -PassThru -NoNewWindow
 if (-not $smoke.WaitForExit(420000)) { $smoke.Kill(); throw 'installed backend --smoke timed out' }
 if ($smoke.ExitCode -ne 0) {
@@ -87,7 +93,8 @@ if ($smoke.ExitCode -ne 0) {
   throw "installed backend --smoke failed: $($smoke.ExitCode)"
 }
 Write-Output "build-windows: installed backend smoke passed"
-# Seed user config and private knowledge, then prove overwrite upgrade & uninstall preserve MQDH_HOME.
+# Seed user config and private knowledge, then prove overwrite upgrade preserves MQDH_HOME
+# and reuses the cached Node runtime layer without re-supplying MQDH_TAURI_NODE_ARCHIVE.
 $sentinelConfigDir = Join-Path $smokeHome 'config'
 $sentinelKnowDir = Join-Path $smokeHome 'knowledge/sources'
 New-Item -ItemType Directory -Force $sentinelConfigDir, $sentinelKnowDir | Out-Null
@@ -99,6 +106,7 @@ Write-Output "build-windows: overwrite upgrade"
 $upgrade = Start-Process -FilePath $final -ArgumentList '/S' -PassThru
 if (-not $upgrade.WaitForExit(240000)) { $upgrade.Kill(); throw 'NSIS overwrite upgrade timed out' }
 if ($upgrade.ExitCode -ne 0) { throw "NSIS overwrite upgrade failed: $($upgrade.ExitCode)" }
+Remove-Item Env:MQDH_TAURI_NODE_ARCHIVE -ErrorAction SilentlyContinue
 $smoke2 = Start-Process -FilePath $installed -ArgumentList '--smoke' -PassThru -NoNewWindow
 if (-not $smoke2.WaitForExit(420000)) { $smoke2.Kill(); throw 'post-upgrade backend --smoke timed out' }
 if ($smoke2.ExitCode -ne 0) { throw "post-upgrade backend --smoke failed: $($smoke2.ExitCode)" }

@@ -109,6 +109,7 @@ export const PUBLIC_RELEASE_HOSTS = [
   'release-assets.githubusercontent.com',
   'gitee.com',
   'foruda.gitee.com',
+  's3.cflmy.cn',
 ] as const
 
 /** Gitea API root under the default authority. */

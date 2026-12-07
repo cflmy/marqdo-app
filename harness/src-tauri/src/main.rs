@@ -30,7 +30,7 @@ use tauri::webview::{NewWindowResponse, PageLoadEvent};
 use tauri::{Manager, RunEvent, Url, WebviewUrl, WebviewWindowBuilder};
 
 mod runtime;
-use runtime::{ensure_runtime, RuntimeDependency, StartupProgress};
+use runtime::{ensure_runtime, LocalArchiveOverrides, RuntimeDependency, StartupProgress};
 
 /// Product version embedded from the package manifest at compile time.
 const VERSION: &str = env!("MQDH_PRODUCT_VERSION");
@@ -322,8 +322,20 @@ fn resolve_runtime(
     }
     if let Some(value) = option_env!("MQDH_RUNTIME_DEPENDENCY") {
         let dependency = RuntimeDependency::parse(value)?;
-        let local = std::env::var_os("MQDH_TAURI_RUNTIME_ARCHIVE").map(PathBuf::from);
-        return ensure_runtime(local.as_deref(), Some(&dependency), home, app.is_none(), on_status);
+        let local_app = std::env::var_os("MQDH_TAURI_APP_ARCHIVE")
+            .or_else(|| std::env::var_os("MQDH_TAURI_RUNTIME_ARCHIVE"))
+            .map(PathBuf::from);
+        let local_node = std::env::var_os("MQDH_TAURI_NODE_ARCHIVE").map(PathBuf::from);
+        return ensure_runtime(
+            LocalArchiveOverrides {
+                app: local_app.as_deref(),
+                node: local_node.as_deref(),
+            },
+            Some(&dependency),
+            home,
+            app.is_none(),
+            on_status,
+        );
     }
     let mut archives: Vec<PathBuf> = Vec::new();
     if let Some(app) = app {
@@ -353,7 +365,13 @@ fn resolve_runtime(
     archives.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources").join("mqdh-runtime.tar.gz"));
     for archive in archives {
         if archive.is_file() {
-            return ensure_runtime(Some(&archive), None, home, app.is_none(), on_status);
+            return ensure_runtime(
+                LocalArchiveOverrides { app: Some(&archive), node: None },
+                None,
+                home,
+                app.is_none(),
+                on_status,
+            );
         }
     }
     Err("bundled MQDH runtime archive is missing from the installation".to_string())

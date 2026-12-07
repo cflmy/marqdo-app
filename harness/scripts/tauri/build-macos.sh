@@ -23,9 +23,20 @@ pnpm install --frozen-lockfile
 # Type checking runs in the same-SHA Linux lane; native lanes only need the
 # build artifacts plus the staged runtime tree.
 DSH_CLIENT_TITLE="${DSH_CLIENT_TITLE:-Marqdo Harness}" pnpm run build:artifacts
-bash scripts/tauri/stage-tree.sh
-node scripts/tauri/runtime-dependency.mjs src-tauri/resources/mqdh-runtime.archive "$target"
-runtime_archive="$(cat "$out/runtime-dependency-$target.txt")"
+MQDH_STAGE_TARGET="$target" bash scripts/tauri/stage-tree.sh
+stage_json="$out/runtime-stage-$target.json"
+app_stage="$(node -e 'const r=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); console.log(r.app.path)' "$stage_json")"
+node_stage="$(node -e 'const r=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); console.log(r.node.path)' "$stage_json")"
+node_ver="$(node -e 'const r=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); console.log(r.nodeVersion)' "$stage_json")"
+node scripts/tauri/runtime-dependency.mjs \
+    --app "$app_stage" \
+    --node "$node_stage" \
+    --node-version "$node_ver" \
+    --target "$target"
+dep_json="$out/runtime-dependency-$target.json"
+app_archive="$(node -e 'const r=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); console.log(r.app.archive)' "$dep_json")"
+node_archive="$(node -e 'const r=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); console.log(r.node.archive)' "$dep_json")"
+node scripts/tauri/verify-runtime-budget.mjs "$app_archive" "$node_archive" --out "$out/runtime-budget-$target.json"
 rm -rf src-tauri/resources
 # The staged runtime archive is distributed separately; dropping the install
 # tree here keeps the runner inside its disk budget before the Rust/tauri build.
@@ -65,12 +76,13 @@ hdiutil detach "$mount" >/dev/null
 binary="$installed/Contents/MacOS/mqdh-desktop"
 "$binary" --version | grep -F -- "$version"
 smoke_home="$smoke/MQDH Home"
-if ! MQDH_HOME="$smoke_home" MQDH_TAURI_RUNTIME_ARCHIVE="$runtime_archive" "$binary" --smoke; then
+if ! MQDH_HOME="$smoke_home" MQDH_TAURI_APP_ARCHIVE="$app_archive" MQDH_TAURI_NODE_ARCHIVE="$node_archive" "$binary" --smoke; then
     echo "--- mqdh desktop log ---" >&2
     cat "$smoke_home/logs/mqdh-desktop.log" >&2 || true
     exit 1
 fi
-# Seed user config and private knowledge, then verify overwrite upgrade & uninstall preserve MQDH_HOME.
+# Seed user config and private knowledge, then verify overwrite upgrade preserves MQDH_HOME
+# and reuses the cached Node runtime layer without re-supplying MQDH_TAURI_NODE_ARCHIVE.
 mkdir -p "$smoke_home/config" "$smoke_home/knowledge/sources"
 printf '{"sentinel":"preserve-macos"}\n' > "$smoke_home/config/user-sentinel.json"
 printf '# Private Note\n' > "$smoke_home/knowledge/sources/sentinel.md"
@@ -81,7 +93,7 @@ rm -rf "$installed"
 ditto "$app" "$installed"
 hdiutil detach "$mount" >/dev/null
 "$binary" --version | grep -F -- "$version"
-if ! MQDH_HOME="$smoke_home" MQDH_TAURI_RUNTIME_ARCHIVE="$runtime_archive" "$binary" --smoke; then
+if ! MQDH_HOME="$smoke_home" MQDH_TAURI_APP_ARCHIVE="$app_archive" "$binary" --smoke; then
     echo "--- mqdh desktop log (after overwrite upgrade) ---" >&2
     cat "$smoke_home/logs/mqdh-desktop.log" >&2 || true
     exit 1
