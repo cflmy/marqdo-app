@@ -3,10 +3,10 @@
     {
       "id": "app-harness",
       "path": "harness",
-      "projected_tree_digest": "sha256:88404703ba895daa792fa1e8d39ab0b5b796f815613e30e35620073a5ca98b15",
+      "projected_tree_digest": "sha256:9f87b72669c6148b854f4f5d55ea363dc08f106ba30c033c71ace50140260892",
       "repository": "marqdo-app-harness",
-      "source_sha": "56335ca29da52b15da9fabe94c3fa2732de6958f",
-      "source_tree_digest": "sha256:c62ac1749a7b2968ab0b93b9ae3152ffe687e4379ab75977ab2bdd2449bf57e1",
+      "source_sha": "540033e3c1216418a5aefc4b748a1761a024b85c",
+      "source_tree_digest": "sha256:d647f9f50322a30916402872a1b48799be3c71ef8e74d00f2418ba53bae82f5d",
       "transform_digest": "sha256:5f96da5ddd609106e6a1299ba941c05c5eefd2623b98bffc328f82509b32d1ed"
     }
   ],
@@ -24,14 +24,14 @@
       "path": ".github/workflows/mqdh-release.yml"
     }
   ],
-  "projected_tree_digest": "sha256:cd71d2291ed1fb0f2e5e7b12a05b4694e06380ea363c8ac9770a6985d8faed28",
+  "projected_tree_digest": "sha256:b62e6618c5d54ff5878ae88ad73cca0dab5fb6c6424cf872819371dbb9020e81",
   "projection_policy_digest": "sha256:af2708d412d111dface1f763e9b971a3ec7b42f1037a9257e13c4adbfb0ee5e3",
   "public_repository": "marqdo-app",
   "schema": "marqdo.public-source-map",
   "schema_version": 1,
   "source": {
-    "domain_sha": "6d49b78eb03812272f8dd8139f178fe0a2c39608",
-    "root_sha": "7060aef911933934780ca5c47b3f7af13fb25a34"
+    "domain_sha": "2855ce11e005762c1d07f6b3a2b7961d10cefeff",
+    "root_sha": "e0b11c1af4de60c7cfa2fc90cde765b438ca5e2e"
   },
   "transforms": [
     {

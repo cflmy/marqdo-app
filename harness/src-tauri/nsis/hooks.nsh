@@ -18,7 +18,7 @@
 !macro NSIS_HOOK_POSTINSTALL
   SetOutPath "$INSTDIR"
   Delete "$INSTDIR\mqdh-icon-*.ico"
-  File "/oname=$INSTDIR\${MQDH_ICON_FILENAME}" "${__FILEDIR__}\..\icons\icon.ico"
+  File "/oname=$INSTDIR\${MQDH_ICON_FILENAME}" "${MUI_ICON}"
 
   ; Always bind the Start Menu shortcut to the hashed icon resource index 0.
   !insertmacro MQDH_REFRESH_SHORTCUT "$SMPROGRAMS\${PRODUCTNAME}.lnk"

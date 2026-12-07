@@ -45,6 +45,11 @@ test('NSIS hooks bind shortcuts to content-hashed icon filename matching icon.ic
   assert.ok(hooks.includes('!macro NSIS_HOOK_POSTINSTALL'), 'missing NSIS_HOOK_POSTINSTALL')
   assert.ok(hooks.includes('!macro NSIS_HOOK_POSTUNINSTALL'), 'missing NSIS_HOOK_POSTUNINSTALL')
   assert.ok(hooks.includes('Delete "$INSTDIR\\mqdh-icon-*.ico"'), 'must clean stale hashed icons')
+  assert.ok(
+    hooks.includes('File "/oname=$INSTDIR\\${MQDH_ICON_FILENAME}" "${MUI_ICON}"'),
+    'must source hashed icon from Tauri-resolved ${MUI_ICON} rather than relative ${__FILEDIR__}',
+  )
+  assert.ok(!hooks.includes('${__FILEDIR__}'), 'must not rely on ${__FILEDIR__} inside Tauri NSIS hooks')
   assert.ok(hooks.includes('"$INSTDIR\\${MQDH_ICON_FILENAME}" 0'), 'shortcuts must bind explicit hashed .ico at index 0')
   assert.ok(hooks.includes('SHChangeNotify(i 0x00002000, i 0x1005'), 'must flush SHCNE_UPDATEITEM notifications')
   assert.ok(hooks.includes('SHChangeNotify(i 0x08000000, i 0x1000'), 'must flush SHCNE_ASSOCCHANGED notification')
