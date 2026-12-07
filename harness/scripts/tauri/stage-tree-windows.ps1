@@ -9,7 +9,11 @@ Set-StrictMode -Version Latest
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 $out = if ($env:MARQDO_CI_OUT) { $env:MARQDO_CI_OUT } else { Join-Path $root '.ci' }
 $target = if ($env:MQDH_STAGE_TARGET) { $env:MQDH_STAGE_TARGET } else { 'x86_64-pc-windows-msvc' }
-$format = if ($env:MQDH_STAGE_FORMAT) { $env:MQDH_STAGE_FORMAT } else { 'auto' }
+# Windows ships native System32\tar.exe (bsdtar) with built-in zlib (.tar.gz)
+# across Windows 10, Windows 11, and Server 2022, whereas older bsdtar builds
+# lack liblzma and hang on .tar.xz. Slim .tar.gz stays well under the 95 MiB
+# budget (~68 MiB layered) and lets mqdh-desktop count entries in-process via flate2.
+$format = if ($env:MQDH_STAGE_FORMAT) { $env:MQDH_STAGE_FORMAT } else { 'gz' }
 
 New-Item -ItemType Directory -Force -Path $out | Out-Null
 
@@ -32,13 +36,21 @@ try {
     $probeDir = Join-Path $workRoot ("mqdh-reparse-probe-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
     New-Item -ItemType Directory -Force -Path $probeDir | Out-Null
     try {
-        $arcUnix = $appArchive.Replace('\', '/')
-        $probeUnix = $probeDir.Replace('\', '/')
-        $tarVer = (& tar.exe --version 2>&1) -join ' '
-        if ($tarVer -match 'GNU tar') {
-            & tar.exe --force-local -xf $arcUnix -C $probeUnix
+        # Exercise the exact native System32\tar.exe binary that mqdh-desktop.exe uses
+        # on end-user Windows hosts so archive format & extraction compatibility are
+        # validated during staging rather than only inside --smoke.
+        $systemTar = if ($env:SystemRoot) { Join-Path $env:SystemRoot 'System32\tar.exe' } else { '' }
+        if ($systemTar -and (Test-Path -LiteralPath $systemTar)) {
+            & $systemTar -xf $appArchive -C $probeDir
         } else {
-            & tar.exe -xf $arcUnix -C $probeUnix
+            $arcUnix = $appArchive.Replace('\', '/')
+            $probeUnix = $probeDir.Replace('\', '/')
+            $tarVer = (& tar.exe --version 2>&1) -join ' '
+            if ($tarVer -match 'GNU tar') {
+                & tar.exe --force-local -xf $arcUnix -C $probeUnix
+            } else {
+                & tar.exe -xf $arcUnix -C $probeUnix
+            }
         }
         if ($LASTEXITCODE -ne 0) { throw "Windows staged archive extraction probe failed: $LASTEXITCODE" }
         $links = @(Get-ChildItem -LiteralPath $probeDir -Recurse -Force -ErrorAction SilentlyContinue |

@@ -555,8 +555,8 @@ fn download_and_verify_archive(
 fn tar_command() -> Command {
     #[cfg(windows)]
     {
-        // Always prefer Windows' native System32\tar.exe (bsdtar with liblzma) over any
-        // GNU tar on PATH (such as Git Bash's /usr/bin/tar.exe), which misinterprets
+        // Always prefer Windows' native System32\tar.exe (bsdtar with built-in zlib) over
+        // any GNU tar on PATH (such as Git Bash's /usr/bin/tar.exe), which misinterprets
         // Windows drive letters like `D:\...` as remote SSH hosts unless `--force-local` is passed.
         if let Some(system_root) = std::env::var_os("SystemRoot") {
             let bsdtar = PathBuf::from(system_root).join("System32").join("tar.exe");

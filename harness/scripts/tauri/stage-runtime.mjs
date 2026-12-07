@@ -642,7 +642,13 @@ function resolveSourceSha() {
   return sha
 }
 
-function supportsTarXz() {
+function supportsTarXz(targetPlatform) {
+  // Windows' built-in System32\tar.exe (bsdtar on Windows 10 / Server 2022)
+  // supports .tar.gz via built-in zlib but can lack liblzma and hang on .tar.xz
+  // even when Git Bash's GNU tar on a CI runner succeeds. Default Windows to gz.
+  if (targetPlatform === 'win32' || process.platform === 'win32') {
+    return false
+  }
   const probe = mkdtempSync(join(tmpdir(), 'mqdh-xz-probe-'))
   try {
     writeFileSync(join(probe, 'p.txt'), 'ok\n')
@@ -686,7 +692,7 @@ function main() {
     ? 'gz'
     : values.format === 'xz'
       ? 'xz'
-      : (supportsTarXz() ? 'xz' : 'gz')
+      : (supportsTarXz(target.platform) ? 'xz' : 'gz')
   const ext = format === 'xz' ? 'tar.xz' : 'tar.gz'
   const mode = values.mode
   if (!['layered', 'combined', 'both'].includes(mode)) {
