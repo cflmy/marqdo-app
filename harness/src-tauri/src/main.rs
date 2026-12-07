@@ -459,6 +459,42 @@ fn run_smoke() -> ! {
         }
     };
     log_line(&home, &format!("smoke: tree={} version={VERSION}", tree.display()));
+    // Verify critical runtime modules (notably koffi FFI bindings used by session
+    // persistence and native directory picker) resolve cleanly under the staged Node.
+    let probe_script = r#"
+import { createRequire } from 'node:module';
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
+const tree = process.argv[1];
+const req = createRequire(join(tree, 'package.json'));
+if (existsSync(join(tree, 'node_modules', 'koffi'))) {
+  const esm = await import('koffi');
+  const cjs = req('koffi');
+  const ver = esm.default?.version ?? esm.version ?? cjs.version;
+  if (!ver) throw new Error('koffi loaded without version');
+}
+"#;
+    let probe_status = Command::new(&node)
+        .current_dir(&tree)
+        .args(["--input-type=module", "-e", probe_script])
+        .arg(&tree)
+        .output();
+    match probe_status {
+        Ok(out) if out.status.success() => {
+            log_line(&home, "smoke: runtime module probe (koffi ESM/CJS) OK");
+        }
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            log_line(&home, &format!("smoke: runtime module probe FAIL: {stderr}"));
+            eprintln!("mqdh-desktop-smoke: FAIL runtime module probe: {stderr}");
+            std::process::exit(1);
+        }
+        Err(error) => {
+            log_line(&home, &format!("smoke: runtime module probe spawn FAIL: {error}"));
+            eprintln!("mqdh-desktop-smoke: FAIL runtime module probe spawn: {error}");
+            std::process::exit(1);
+        }
+    }
     let mut command = backend_command(&node, &tree, &home);
     let mut child = match command.spawn() {
         Ok(child) => child,

@@ -163,6 +163,9 @@ function manifestUsesDir(manifest, dirName) {
     || serialized.includes(`"${dirName}/`)
 }
 
+const NON_RUNTIME_SRC_EXT_RE = /\.(?:tsx?|mts|cts|c|cc|cpp|cxx|h|hh|hpp|hxx|rs|go|java|swift|mm?|asm|s|gypi?|cmake|o|obj|lo|la)$/iu
+const NON_RUNTIME_SRC_FILES_RE = /^(?:CMakeLists\.txt|binding\.gyp|Cargo\.toml|Cargo\.lock|Makefile|meson\.build|BUILD(?:\.bazel)?)$/iu
+
 /**
  * Determine whether a file or directory inside a staged package should be omitted.
  * Extends apps/desktop/scripts/runtime-file-policy.ts uniformly across all three platforms.
@@ -208,9 +211,17 @@ export function shouldExcludePackageEntry(pkgName, relPath, isDir, target, manif
     if (parts[0] === 'src') return 'workspace source dir'
   }
 
-  // Strip unused source directories from compiled external packages.
+  // External packages (e.g., koffi, protobufjs, stylis, cose-base) frequently
+  // point `main`/`exports` to root wrappers (`./index.js`) that re-export files
+  // under `./src/*.js` without mentioning `src/` in package.json. Never delete
+  // external `src/` directories wholesale; strip only non-runtime source/build
+  // files while preserving `.js`/`.cjs`/`.mjs`/`.json`/`.node`/`.wasm` runtime assets.
   if (!isMarqdoPkg && !pkgName.startsWith('@deepseek-ai/') && parts[0] === 'src' && !manifestUsesDir(manifest, 'src')) {
-    return 'unused source dir'
+    if (isDir) return undefined
+    if (NON_RUNTIME_SRC_EXT_RE.test(name) || NON_RUNTIME_SRC_FILES_RE.test(name)) {
+      return 'unused source file'
+    }
+    return undefined
   }
 
   // Platform-specific native binary & compiler-output pruning.
@@ -255,7 +266,16 @@ export function shouldExcludePackageEntry(pkgName, relPath, isDir, target, manif
 }
 
 function copyFilteredDir(srcDir, destDir, pkgName, target, manifest, isMarqdoPkg, relPrefix = '') {
-  mkdirSync(destDir, { recursive: true })
+  let copiedAny = false
+  const ensureDest = () => {
+    if (!copiedAny) {
+      mkdirSync(destDir, { recursive: true })
+      copiedAny = true
+    }
+  }
+  if (relPrefix === '') {
+    ensureDest()
+  }
   for (const entry of readdirSync(srcDir)) {
     if (entry === 'node_modules') continue
     const srcPath = join(srcDir, entry)
@@ -279,14 +299,17 @@ function copyFilteredDir(srcDir, destDir, pkgName, target, manifest, isMarqdoPkg
     }
     const destPath = join(destDir, entry)
     if (isDir) {
-      copyFilteredDir(srcPath, destPath, pkgName, target, manifest, isMarqdoPkg, relPath)
+      const childCopied = copyFilteredDir(srcPath, destPath, pkgName, target, manifest, isMarqdoPkg, relPath)
+      if (childCopied) copiedAny = true
     } else if (st.isFile()) {
+      ensureDest()
       copyFileSync(srcPath, destPath)
       if (process.platform !== 'win32' && (st.mode & 0o111) !== 0) {
         chmodSync(destPath, st.mode & 0o777)
       }
     }
   }
+  return copiedAny
 }
 
 function scanWorkspacePackages(repoRoot) {
@@ -469,13 +492,17 @@ function materializeAppTree(repoRoot, appDir, target, sourceSha, includePortable
     if (process.platform !== 'win32') chmodSync(join(appDir, 'install.sh'), 0o755)
   }
 
-  // 2. Compiled CLI launcher (apps/cli/lib/*.js + trimmed package.json with
-  //    exact runtime dependencies so Cordis plugin loader resolves every bundle).
+  // 2. Compiled CLI launcher (apps/cli/lib/*.js + trimmed package.json).
+  //    `collectInstallationScopePackages` already traverses transitive workspace
+  //    dependencies via BFS, so declaring only root workspace packages + CLI
+  //    direct externals avoids making PluginManager.readBundles() scan ~300
+  //    non-bundle utility packages on every Plugins page load.
   const cliDest = join(appDir, 'apps', 'cli')
   mkdirSync(join(cliDest, 'lib'), { recursive: true })
   const cliManifest = JSON.parse(readFileSync(join(repoRoot, 'apps', 'cli', 'package.json'), 'utf8'))
   const cliRuntimeDeps = {}
-  for (const wsName of [...visitedWs].sort()) {
+  for (const wsName of [...MQDH_WORKSPACE_ROOTS].sort()) {
+    if (!visitedWs.has(wsName)) continue
     const pkg = wsPkgs.get(wsName)
     if (pkg) cliRuntimeDeps[wsName] = pkg.manifest.version ?? '0.0.0'
   }
@@ -500,11 +527,115 @@ function materializeAppTree(repoRoot, appDir, target, sourceSha, includePortable
   }
 
   // 3. @marqdo/* product packages under packages/marqdo/ (referenced by scripts/mqdh.mjs).
-  for (const sub of ['bundle', 'harness', 'ui']) {
-    const src = join(repoRoot, 'packages', 'marqdo', sub)
-    const manifest = JSON.parse(readFileSync(join(src, 'package.json'), 'utf8'))
-    const dest = join(appDir, 'packages', 'marqdo', sub)
-    copyFilteredDir(src, dest, manifest.name, target, manifest, true)
+  //    Precompile @marqdo/mqdh-harness and @marqdo/mqdh-bundle via tsdown into
+  //    minimal ESM lib/*.mjs when tsdown is available so the desktop runtime
+  //    avoids per-file Node TypeScript stripping on every startup.
+  const tsdownBin = join(repoRoot, 'node_modules', '.bin', process.platform === 'win32' ? 'tsdown.cmd' : 'tsdown')
+  const precompiledMarqdo = existsSync(tsdownBin)
+  if (precompiledMarqdo) {
+    const harnessDest = join(appDir, 'packages', 'marqdo', 'harness')
+    const bundleDest = join(appDir, 'packages', 'marqdo', 'bundle')
+    mkdirSync(join(harnessDest, 'lib'), { recursive: true })
+    mkdirSync(join(bundleDest, 'lib'), { recursive: true })
+
+    execFileSync(tsdownBin, [
+      join(repoRoot, 'packages', 'marqdo', 'harness', 'src', 'index.ts'),
+      join(repoRoot, 'packages', 'marqdo', 'harness', 'src', 'web', 'index.ts'),
+      join(repoRoot, 'packages', 'marqdo', 'harness', 'src', 'cli', 'main.ts'),
+      join(repoRoot, 'packages', 'marqdo', 'harness', 'src', 'version.ts'),
+      '--no-config',
+      '--out-dir', join(harnessDest, 'lib'),
+      '--format', 'esm',
+      '--platform', 'node',
+      '--target', 'node24',
+      '--no-dts',
+      '--deps.neverBundle', '@deepseek-ai/cordis',
+      '--deps.neverBundle', '@deepseek-ai/schemastery',
+      '--deps.neverBundle', '@deepseek-ai/dsh-tools',
+      '--deps.neverBundle', '@deepseek-ai/dsh-host-webserver',
+      '--deps.neverBundle', '@deepseek-ai/dsh-api-workspace-controller',
+    ], { cwd: join(repoRoot, 'packages', 'marqdo', 'harness'), stdio: 'pipe' })
+
+    const harnessSrc = join(repoRoot, 'packages', 'marqdo', 'harness')
+    const harnessManifest = JSON.parse(readFileSync(join(harnessSrc, 'package.json'), 'utf8'))
+    const assetsSrc = join(harnessSrc, 'assets')
+    if (existsSync(assetsSrc)) {
+      copyFilteredDir(assetsSrc, join(harnessDest, 'assets'), harnessManifest.name, target, harnessManifest, true)
+    }
+    const findEmitted = (libRoot, candidates) => {
+      for (const c of candidates) {
+        if (existsSync(join(libRoot, c))) return `./lib/${c}`
+      }
+      throw new Error(`stage-runtime: cannot locate emitted bundle among ${candidates.join(', ')} in ${libRoot}`)
+    }
+    const harnessMain = findEmitted(join(harnessDest, 'lib'), ['index.mjs', 'index.js'])
+    const harnessWeb = findEmitted(join(harnessDest, 'lib'), ['web/index.mjs', 'web/index.js', 'index2.mjs', 'index2.js'])
+    const harnessCli = findEmitted(join(harnessDest, 'lib'), ['cli/main.mjs', 'cli/main.js', 'main.mjs', 'main.js'])
+    const harnessVersion = findEmitted(join(harnessDest, 'lib'), ['version.mjs', 'version.js'])
+    writeFileSync(join(harnessDest, 'package.json'), `${JSON.stringify({
+      name: harnessManifest.name,
+      version: harnessManifest.version,
+      description: harnessManifest.description,
+      private: true,
+      type: 'module',
+      license: harnessManifest.license,
+      dshUpstreamSha: harnessManifest.dshUpstreamSha,
+      main: harnessMain,
+      exports: {
+        '.': harnessMain,
+        './web': harnessWeb,
+        './cli': harnessCli,
+        './version': harnessVersion,
+        './package.json': './package.json',
+      },
+    }, null, 2)}\n`)
+
+    execFileSync(tsdownBin, [
+      join(repoRoot, 'packages', 'marqdo', 'bundle', 'src', 'index.ts'),
+      '--no-config',
+      '--out-dir', join(bundleDest, 'lib'),
+      '--format', 'esm',
+      '--platform', 'node',
+      '--target', 'node24',
+      '--no-dts',
+      '--deps.neverBundle', '@deepseek-ai/cordis',
+      '--deps.neverBundle', '@marqdo/mqdh-harness',
+      '--deps.neverBundle', '@marqdo/mqdh-ui',
+    ], { cwd: join(repoRoot, 'packages', 'marqdo', 'bundle'), stdio: 'pipe' })
+    const bundleSrc = join(repoRoot, 'packages', 'marqdo', 'bundle')
+    const bundleManifest = JSON.parse(readFileSync(join(bundleSrc, 'package.json'), 'utf8'))
+    copyFileSync(join(bundleSrc, 'cordis.patch.yml'), join(bundleDest, 'cordis.patch.yml'))
+    const bundleMain = findEmitted(join(bundleDest, 'lib'), ['index.mjs', 'index.js'])
+    writeFileSync(join(bundleDest, 'package.json'), `${JSON.stringify({
+      name: bundleManifest.name,
+      version: bundleManifest.version,
+      description: bundleManifest.description,
+      private: true,
+      type: 'module',
+      license: bundleManifest.license,
+      main: bundleMain,
+      exports: {
+        '.': bundleMain,
+        './cordis.patch.yml': './cordis.patch.yml',
+        './package.json': './package.json',
+      },
+      dsh: bundleManifest.dsh,
+      dependencies: {
+        '@marqdo/mqdh-harness': harnessManifest.version,
+        '@marqdo/mqdh-ui': '0.1.0',
+      },
+    }, null, 2)}\n`)
+
+    const uiSrc = join(repoRoot, 'packages', 'marqdo', 'ui')
+    const uiManifest = JSON.parse(readFileSync(join(uiSrc, 'package.json'), 'utf8'))
+    copyFilteredDir(uiSrc, join(appDir, 'packages', 'marqdo', 'ui'), uiManifest.name, target, uiManifest, false)
+  } else {
+    for (const sub of ['bundle', 'harness', 'ui']) {
+      const src = join(repoRoot, 'packages', 'marqdo', sub)
+      const manifest = JSON.parse(readFileSync(join(src, 'package.json'), 'utf8'))
+      const dest = join(appDir, 'packages', 'marqdo', sub)
+      copyFilteredDir(src, dest, manifest.name, target, manifest, true)
+    }
   }
 
   // 4. Materialize selected workspace packages into node_modules/ (symlink-free).
@@ -515,7 +646,15 @@ function materializeAppTree(repoRoot, appDir, target, sourceSha, includePortable
     if (!pkg) continue
     const isMarqdoPkg = wsName.startsWith('@marqdo/')
     const dest = join(rootNm, ...wsName.split('/'))
-    copyFilteredDir(pkg.dir, dest, wsName, target, pkg.manifest, isMarqdoPkg)
+    if (precompiledMarqdo && wsName === '@marqdo/mqdh-harness') {
+      copyFilteredDir(join(appDir, 'packages', 'marqdo', 'harness'), dest, wsName, target, pkg.manifest, true)
+    } else if (precompiledMarqdo && wsName === '@marqdo/mqdh-bundle') {
+      copyFilteredDir(join(appDir, 'packages', 'marqdo', 'bundle'), dest, wsName, target, pkg.manifest, true)
+    } else if (precompiledMarqdo && wsName === '@marqdo/mqdh-ui') {
+      copyFilteredDir(join(appDir, 'packages', 'marqdo', 'ui'), dest, wsName, target, pkg.manifest, false)
+    } else {
+      copyFilteredDir(pkg.dir, dest, wsName, target, pkg.manifest, isMarqdoPkg)
+    }
   }
 
   // 5. Materialize hoisted external packages into node_modules/ (symlink-free).
@@ -574,6 +713,126 @@ function materializeAppTree(repoRoot, appDir, target, sourceSha, includePortable
     workspacePackages: visitedWs.size,
     externalPackages: extInstances.size,
     hoistedExternals: hoisted.size,
+  }
+}
+
+const RELATIVE_SRC_SPECIFIER_RE = /(?:from\s+|import\s*\(\s*|require\s*\(\s*)['"](\.\/src\/[^'"?#]+)['"]/g
+
+function resolveRelativeTargetExists(pkgDir, relSpec) {
+  const base = join(pkgDir, relSpec)
+  const candidates = [
+    base,
+    `${base}.js`,
+    `${base}.cjs`,
+    `${base}.mjs`,
+    `${base}.json`,
+    join(base, 'index.js'),
+    join(base, 'index.cjs'),
+    join(base, 'index.mjs'),
+  ]
+  return candidates.some(c => existsSync(c))
+}
+
+/**
+ * Verify that critical runtime entrypoints in a staged MQDH app tree survived
+ * pruning, including external packages whose root wrappers import `./src/*`
+ * and (when staging for the host platform) live Node ESM/CJS loading of `koffi`.
+ */
+export function verifyStagedRuntimeTree(appDir, options = {}) {
+  const { nodeBinary, target } = options
+  const nmDir = join(appDir, 'node_modules')
+  if (!existsSync(nmDir)) {
+    throw new Error(`stage-runtime: staged app tree missing node_modules at ${nmDir}`)
+  }
+
+  // 1. Static check: ensure root JS wrappers referencing `./src/*` resolve to real files.
+  const pkgDirs = []
+  for (const entry of readdirSync(nmDir)) {
+    const full = join(nmDir, entry)
+    if (entry.startsWith('@')) {
+      try {
+        if (!statSync(full).isDirectory()) continue
+      } catch {
+        continue
+      }
+      for (const sub of readdirSync(full)) {
+        pkgDirs.push({ name: `${entry}/${sub}`, dir: join(full, sub) })
+      }
+    } else {
+      pkgDirs.push({ name: entry, dir: full })
+    }
+  }
+
+  const missingRefs = []
+  for (const { name, dir } of pkgDirs) {
+    if (name.startsWith('@deepseek-ai/') || name.startsWith('@marqdo/')) continue
+    let entries
+    try {
+      entries = readdirSync(dir)
+    } catch {
+      continue
+    }
+    for (const file of entries) {
+      if (!/\.(?:[cm]?js)$/u.test(file)) continue
+      const full = join(dir, file)
+      try {
+        if (!statSync(full).isFile()) continue
+        const content = readFileSync(full, 'utf8')
+        RELATIVE_SRC_SPECIFIER_RE.lastIndex = 0
+        let match
+        while ((match = RELATIVE_SRC_SPECIFIER_RE.exec(content)) !== null) {
+          const spec = match[1]
+          if (spec && !resolveRelativeTargetExists(dir, spec)) {
+            missingRefs.push(`${name}/${file} -> ${spec}`)
+          }
+        }
+      } catch {
+        continue
+      }
+    }
+  }
+  if (missingRefs.length > 0) {
+    throw new Error(`stage-runtime: missing ./src/ runtime entrypoints in staged tree: ${missingRefs.join(', ')}`)
+  }
+
+  // 2. Explicit koffi check whenever koffi is part of the runtime closure.
+  const koffiDir = join(nmDir, 'koffi')
+  if (existsSync(koffiDir)) {
+    for (const rel of ['index.js', 'index.cjs', 'src/koffi/index.js', 'src/koffi/index.cjs']) {
+      if (!existsSync(join(koffiDir, rel))) {
+        throw new Error(`stage-runtime: staged koffi package missing ${rel}`)
+      }
+    }
+  }
+
+  // 3. Live Node import/require verification when targeting the current host platform.
+  const canRunHostNode = Boolean(nodeBinary)
+    && (!target || (target.platform === process.platform && target.arch === process.arch))
+  if (canRunHostNode) {
+    const probeScript = [
+      'import { createRequire } from "node:module";',
+      'import { existsSync } from "node:fs";',
+      'import { join } from "node:path";',
+      'const appDir = process.argv[1];',
+      'const req = createRequire(join(appDir, "package.json"));',
+      'if (existsSync(join(appDir, "node_modules", "koffi"))) {',
+      '  const esm = await import("koffi");',
+      '  const cjs = req("koffi");',
+      '  const ver = esm.default?.version ?? esm.version ?? cjs.version;',
+      '  if (!ver) throw new Error("koffi loaded without version");',
+      '}',
+      'for (const pkg of ["protobufjs", "stylis", "restructure", "cose-base", "layout-base"]) {',
+      '  if (existsSync(join(appDir, "node_modules", pkg))) {',
+      '    await import(pkg);',
+      '    req(pkg);',
+      '  }',
+      '}',
+    ].join('\n')
+    execFileSync(nodeBinary, ['--input-type=module', '-e', probeScript, appDir], {
+      cwd: appDir,
+      stdio: 'pipe',
+      encoding: 'utf8',
+    })
   }
 }
 
@@ -732,6 +991,7 @@ function main() {
       const appStage = join(workRoot, 'layered-app')
       const appTree = join(appStage, 'mqdh-app')
       const stats = materializeAppTree(REPO_ROOT, appTree, target, sourceSha, false)
+      verifyStagedRuntimeTree(appTree, { nodeBinary: nodeBin, target })
       const appArchivePath = values['app-out']
         ? resolve(values['app-out'])
         : join(outDir, `mqdh-app-${version}-${targetTriple}.${ext}`)
@@ -757,6 +1017,7 @@ function main() {
       const dirName = `marqdo-harness-${version}-${targetTriple}`
       const combinedTree = join(combinedStage, dirName)
       const stats = materializeAppTree(REPO_ROOT, combinedTree, target, sourceSha, true)
+      verifyStagedRuntimeTree(combinedTree, { nodeBinary: nodeBin, target })
       if (bundleNode) {
         const runtimeDir = join(combinedTree, 'runtime')
         const { nodeVersion } = materializeNodeLayer(runtimeDir, nodeBin, target)

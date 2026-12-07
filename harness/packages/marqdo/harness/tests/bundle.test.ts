@@ -65,8 +65,10 @@ test('the product bundle inserts exactly the Marqdo rows and persona', () => {
   assert.equal(harness.config?.maxRunMs, 300000)
   const prompt = rows.find(row => row.id === 'system-prompt')
   assert.match(String(prompt?.config?.personaPrefix), /Marqdo Harness/)
-  assert.equal(TOOL_NAMES.length, 6)
+  assert.equal(TOOL_NAMES.length, 11)
   assert.deepEqual([...TOOL_NAMES], [
-    'marqdo_find', 'marqdo_read', 'marqdo_check', 'marqdo_program', 'marqdo_ecosystem', 'knowledge_search',
+    'marqdo_find', 'marqdo_read', 'marqdo_check', 'marqdo_program', 'marqdo_call', 'marqdo_ecosystem',
+    'knowledge_search', 'marqdo_knowledge_workbench',
+    'marqdo_dev_inspect', 'marqdo_dev_scaffold', 'marqdo_dev_verify',
   ])
 })

@@ -9,3 +9,10 @@ export declare function shouldExcludePackageEntry(
   manifest: Record<string, unknown>,
   isMarqdoPkg: boolean,
 ): string | undefined
+export declare function verifyStagedRuntimeTree(
+  appDir: string,
+  options?: {
+    nodeBinary?: string
+    target?: { platform: string; arch: string }
+  },
+): void

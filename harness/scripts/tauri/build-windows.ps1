@@ -103,9 +103,24 @@ $sentinelNote = Join-Path $sentinelKnowDir 'sentinel.md'
 Set-Content -Path $sentinelConfig -Value '{"sentinel":"preserve-windows"}' -Encoding utf8NoBOM
 Set-Content -Path $sentinelNote -Value '# Private Note' -Encoding utf8NoBOM
 Write-Output "build-windows: overwrite upgrade"
+# Seed a stale hashed icon and legacy Desktop shortcut pointing to the exe icon
+# (pre-#52 behavior) to verify overwrite upgrade cleans stale icons and rebinds
+# both Start Menu and Desktop shortcuts to the current content-hashed `.ico`.
+$staleIcon = Join-Path $installRoot 'mqdh-icon-00000000.ico'
+Set-Content -Path $staleIcon -Value 'stale' -Encoding ascii
+$legacyDesktopDir = Join-Path $env:USERPROFILE 'Desktop'
+New-Item -ItemType Directory -Force $legacyDesktopDir | Out-Null
+$legacyDesktopLink = Join-Path $legacyDesktopDir 'MQDH.lnk'
+$wsh = New-Object -ComObject WScript.Shell
+$legacyShortcut = $wsh.CreateShortcut($legacyDesktopLink)
+$legacyShortcut.TargetPath = $installed
+$legacyShortcut.IconLocation = "$installed,0"
+$legacyShortcut.Save()
 $upgrade = Start-Process -FilePath $final -ArgumentList '/S' -PassThru
 if (-not $upgrade.WaitForExit(240000)) { $upgrade.Kill(); throw 'NSIS overwrite upgrade timed out' }
 if ($upgrade.ExitCode -ne 0) { throw "NSIS overwrite upgrade failed: $($upgrade.ExitCode)" }
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/tauri/verify-windows-icons.ps1 -Installer $final -Installed $installed -OutDir $out -RequireDesktopShortcut
+if ($LASTEXITCODE -ne 0) { throw "Windows post-upgrade icon and shortcut verification failed: $LASTEXITCODE" }
 Remove-Item Env:MQDH_TAURI_NODE_ARCHIVE -ErrorAction SilentlyContinue
 $smoke2 = Start-Process -FilePath $installed -ArgumentList '--smoke' -PassThru -NoNewWindow
 if (-not $smoke2.WaitForExit(420000)) { $smoke2.Kill(); throw 'post-upgrade backend --smoke timed out' }

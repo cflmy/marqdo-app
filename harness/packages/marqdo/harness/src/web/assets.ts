@@ -8,12 +8,21 @@
  * @module @marqdo/mqdh-harness/web/assets
  */
 
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
+
+function readBrandAsset(filename: string): Buffer {
+  for (const prefix of ['../../assets/', '../assets/']) {
+    const file = fileURLToPath(new URL(`${prefix}${filename}`, import.meta.url))
+    if (existsSync(file)) return readFileSync(file)
+  }
+  throw new Error(`mqdh-web: missing brand asset ${filename}`)
+}
 
 /** Local variants of the official Marqdo mark shared by the workbench and the shell. */
 export const BRAND_IMAGES = new Map([
-  ['/mqdh/brand-light.png', readFileSync(new URL('../../assets/marqdo-logo-black.png', import.meta.url))],
-  ['/mqdh/brand-dark.png', readFileSync(new URL('../../assets/marqdo-logo-white.png', import.meta.url))],
+  ['/mqdh/brand-light.png', readBrandAsset('marqdo-logo-black.png')],
+  ['/mqdh/brand-dark.png', readBrandAsset('marqdo-logo-white.png')],
 ])
 
 /** The workbench document. */
@@ -250,6 +259,29 @@ export const APP_HTML = `<!doctype html>
   </section>
 
   <section id="tab-knowledge" class="panel" role="tabpanel" aria-labelledby="nav-knowledge" hidden>
+    <section class="surface-card" aria-labelledby="project-knowledge-title">
+      <div class="card-head">
+        <div>
+          <h2 id="project-knowledge-title">项目知识编译与检索</h2>
+          <p class="muted">源文件是权威，<code>.marqdo/knowledge.sqlite</code> 为可重建投影。编译、检查与检索全程静态离线，不执行 <code>.mq.md</code>。</p>
+        </div>
+      </div>
+      <form id="pk-scope-form" class="form inline plain">
+        <label>项目范围<input name="scope" id="pk-scope" value="." placeholder="." autocomplete="off"></label>
+        <button type="button" id="pk-compile-btn">编译项目知识</button>
+        <button type="button" id="pk-rebuild-btn" class="ghost">强制重建</button>
+        <button type="button" id="pk-check-btn" class="btn-outline">静态检查与整理提示</button>
+      </form>
+      <div id="pk-status" class="inner-card" aria-live="polite">点击「静态检查」或「编译项目知识」查看项目索引状态与引用诊断。</div>
+      <form id="pk-query-form" class="form inline plain">
+        <label>项目查询<input name="q" required maxlength="500" placeholder="适用范围 / 交期规则" autocomplete="off"></label>
+        <label>类型<select name="kind"><option value="">全部</option><option value="section">section</option><option value="function">function</option></select></label>
+        <label>关系<select name="relation"><option value="">默认</option><option value="references">references</option></select></label>
+        <label><input type="checkbox" name="reverse"> 反向引用</label>
+        <button type="submit">项目检索</button>
+      </form>
+      <div id="pk-results" class="results"></div>
+    </section>
     <div class="split">
       <div class="surface-card">
         <div class="card-head">
@@ -289,6 +321,7 @@ export const APP_HTML = `<!doctype html>
       <button type="button" role="tab" data-work-view="document" aria-selected="true">文稿检查</button>
       <button type="button" role="tab" data-work-view="reader" aria-selected="false">文稿阅读</button>
       <button type="button" role="tab" data-work-view="runs" aria-selected="false">运行记录</button>
+      <button type="button" role="tab" data-work-view="dev" aria-selected="false">生态开发</button>
     </div>
 
     <div id="work-document" class="subpanel">
@@ -301,6 +334,18 @@ export const APP_HTML = `<!doctype html>
         <p class="muted">检查只产生 Analysis 3 与诊断，绝不执行文稿。执行请回到对话，由 marqdo_program 请求审批。</p>
       </section>
       <div id="document-result" class="results"></div>
+      <section class="surface-card">
+        <h2>函数即工具投影（Opt-in）</h2>
+        <p class="muted">显式勾选工作区 <code>.mq.md</code> 文稿后，其导出函数将按 Analysis 3 投影为强类型工具代理（<code>mq_fn__*</code>），绑定 <code>source_digest</code>，所有调用仍经审批与 Observation 1 留证。</p>
+        <form id="fn-tools-form" class="form">
+          <div class="split">
+            <label><input type="checkbox" name="enabled" id="fn-tools-enabled"> 启用工作区函数工具投影</label>
+            <label>文稿路径（逗号分隔）<input name="documents" id="fn-tools-docs" placeholder="examples/geometry.mq.md" autocomplete="off"></label>
+          </div>
+          <button type="submit">保存投影配置并刷新</button>
+        </form>
+        <div id="fn-tools-list" class="results"></div>
+      </section>
     </div>
 
     <div id="work-reader" class="subpanel" hidden>
@@ -322,6 +367,7 @@ export const APP_HTML = `<!doctype html>
         <div class="reader-frame">
           <iframe id="reader-frame" title="View 只读阅读" sandbox="allow-same-origin" referrerpolicy="no-referrer"></iframe>
         </div>
+        <div id="reader-links" class="inner-card" aria-live="polite">打开工作区文稿后，这里展示来自 Knowledge 的出链、反向引用（backlinks）及经 CLI Analysis 3 核验的关联函数。</div>
         <pre id="reader-source-text" class="code" hidden></pre>
       </section>
     </div>
@@ -332,6 +378,36 @@ export const APP_HTML = `<!doctype html>
         <p class="muted">记录绑定源文稿摘要、Analysis、CLI/Bundle 身份与 Observation 终态；源变更后标记为过期。</p>
         <ul id="runs" class="list"></ul>
         <div id="run-detail" class="results"></div>
+      </section>
+    </div>
+
+    <div id="work-dev" class="subpanel" hidden>
+      <section class="surface-card">
+        <h2>生态组件开发（tool / std / ext / app）</h2>
+        <p class="muted">遵循 Marqdo 生态防膨胀与单一事实源规范：校验最低文件集、AGENTS 规范头、密钥/路径防泄漏及真实 CLI Analysis 3 正反例，不复制解析器。</p>
+        <form id="dev-audit-form" class="form inline plain">
+          <label>组件目录（工作区相对路径）<input name="path" placeholder="." autocomplete="off"></label>
+          <label>类型<select name="kind"><option value="">自动识别</option><option value="tool">tool</option><option value="std">std</option><option value="ext">ext</option><option value="app">app</option></select></label>
+          <button type="submit">静态合规检查</button>
+          <button type="button" id="dev-verify-btn" class="ghost">执行 CLI 正反例验证并生成证据</button>
+        </form>
+        <div id="dev-report" class="results"></div>
+      </section>
+      <section class="surface-card">
+        <h2>新建最小合规组件脚手架</h2>
+        <form id="dev-scaffold-form" class="form">
+          <div class="split">
+            <label>组件类型<select name="kind"><option value="tool">tool</option><option value="std">std</option><option value="ext">ext</option><option value="app">app</option></select></label>
+            <label>组件名称（kebab-case）<input name="name" required pattern="[a-z][a-z0-9-]{1,48}" placeholder="sample-rule-tool" autocomplete="off"></label>
+            <label>子目录（可选）<input name="directory" placeholder="默认同名目录" autocomplete="off"></label>
+          </div>
+          <div class="split">
+            <label>说明<input name="description" placeholder="最小可运行 Marqdo 组件" autocomplete="off"></label>
+            <label>扩展领域（仅 ext）<input name="domain" placeholder="web" autocomplete="off"></label>
+          </div>
+          <button type="submit">生成合规骨架</button>
+        </form>
+        <div id="dev-scaffold-result" class="results"></div>
       </section>
     </div>
   </section>
@@ -1221,8 +1297,10 @@ function setWorkView(view) {
     btn.setAttribute('aria-selected', String(selected));
     $('#work-' + btn.dataset.workView).hidden = !selected;
   });
+  if (view === 'document') loadFunctionTools();
   if (view === 'reader') loadReaderStatus();
   if (view === 'runs') loadRuns();
+  if (view === 'dev') loadDevAudit();
 }
 
 function setMaintView(view) {
@@ -2175,9 +2253,82 @@ async function openReader(request) {
     if (status) status.textContent = (data.cached ? '已复用缓存阅读包。' : '已生成并校验阅读包。') + ' 正文来自 View ' + (data.view.version || 'unknown') + '，未执行文稿。';
     if (identity) identity.textContent = 'source ' + data.source.digest + ' · manifest ' + data.manifest_sha256 + (data.anchor ? ' · anchor ' + data.anchor : '');
     $('#reader-source-toggle').disabled = false;
+    if (data.source.kind === 'workspace') {
+      void loadReaderLinks(data.source.relative);
+    }
   } catch (error) {
     if (status) status.textContent = '打开阅读失败：' + error.message + (error.code === 'reader.view_missing' ? '。请先在「能力与扩展」安装 View Tool。' : '');
     if (frame) frame.removeAttribute('src');
+    if ((request.kind || 'workspace') === 'workspace' && request.path) {
+      void loadReaderLinks(request.path);
+    }
+  }
+}
+
+async function loadReaderLinks(docPath) {
+  const host = $('#reader-links');
+  if (!host) return;
+  host.textContent = '正在加载跨文稿引用与关联函数…';
+  try {
+    const scope = String(($('#pk-scope') && $('#pk-scope').value) || '.').trim() || '.';
+    const qs = new URLSearchParams({ path: docPath, scope });
+    const data = await api('/project-knowledge/links?' + qs.toString());
+    host.textContent = '';
+    host.appendChild(el('strong', { text: '跨文稿导航：' + data.document.path + '（索引状态：' + data.database + ' · ' + data.document.digest.slice(0, 19) + '）' }));
+    if (data.outgoing && data.outgoing.length > 0) {
+      host.appendChild(el('p', { class: 'muted', text: '出链（' + data.outgoing.length + '）' }));
+      const ul = el('ul', { class: 'list' });
+      for (const link of data.outgoing) {
+        const li = el('li');
+        li.appendChild(el('span', { text: '[' + link.state + '] ' + link.label + ' → ' + link.raw_target + '（' + link.reason + '） ' }));
+        if (link.can_open && link.workspace_target_path) {
+          const btn = el('button', { type: 'button', class: 'ghost', text: '在阅读器打开' });
+          btn.addEventListener('click', () => {
+            void openReader({ kind: 'workspace', path: link.workspace_target_path, theme: readerState.theme || 'light', anchor: link.anchor || '' });
+          });
+          li.appendChild(btn);
+        }
+        ul.appendChild(li);
+      }
+      host.appendChild(ul);
+    }
+    if (data.backlinks && data.backlinks.length > 0) {
+      host.appendChild(el('p', { class: 'muted', text: '反向引用（' + data.backlinks.length + '）' }));
+      const ul = el('ul', { class: 'list' });
+      for (const back of data.backlinks) {
+        const li = el('li');
+        const label = back.source_path + (back.source_anchor ? '#' + back.source_anchor : '') + '：' + back.label;
+        li.appendChild(el('span', { text: label + ' ' }));
+        const btn = el('button', { type: 'button', class: 'ghost', text: '返回引用处' });
+        btn.addEventListener('click', () => {
+          void openReader({ kind: 'workspace', path: back.workspace_source_path, theme: readerState.theme || 'light', anchor: back.source_anchor || '' });
+        });
+        li.appendChild(btn);
+        ul.appendChild(li);
+      }
+      host.appendChild(ul);
+    }
+    if (data.callable_candidates && data.callable_candidates.length > 0) {
+      host.appendChild(el('p', { class: 'muted', text: '关联可执行函数（CLI Analysis 3 已校验，调用需经审批）' }));
+      const ul = el('ul', { class: 'list' });
+      for (const fn of data.callable_candidates) {
+        const li = el('li');
+        li.appendChild(el('span', { text: fn.target + ' · ' + fn.signature + ' [mode=' + fn.recommended_mode + '] ' }));
+        const btn = el('button', { type: 'button', class: 'ghost', text: '查看函数源码' });
+        btn.addEventListener('click', () => {
+          const anchor = fn.qualified_name.includes('.') ? fn.qualified_name.split('.').pop() : fn.qualified_name;
+          void openReader({ kind: 'workspace', path: fn.relative_path, theme: readerState.theme || 'light', anchor: anchor || '' });
+        });
+        li.appendChild(btn);
+        ul.appendChild(li);
+      }
+      host.appendChild(ul);
+    }
+    if ((!data.outgoing || data.outgoing.length === 0) && (!data.backlinks || data.backlinks.length === 0)) {
+      host.appendChild(el('p', { class: 'muted', text: '当前文稿暂无跨文稿出链或反向引用。' }));
+    }
+  } catch (err) {
+    host.textContent = '跨文稿导航不可用：' + (err && err.message ? err.message : String(err));
   }
 }
 
@@ -2730,6 +2881,271 @@ function bind() {
       });
     } catch {}
   });
+  const renderDevReport = (report, markdown) => {
+    const host = $('#dev-report');
+    if (!host) return;
+    host.textContent = '';
+    const head = el('div', { class: 'inner-card' });
+    head.appendChild(el('strong', { text: '类型：' + report.component_kind + ' · 状态：' + report.status + '（错误 ' + report.summary.errors + ' / 警告 ' + report.summary.warnings + '）' }));
+    head.appendChild(el('p', { class: 'muted', text: '目录：' + report.relative_root + ' · 识别依据：' + report.inspection.detectionReason }));
+    host.appendChild(head);
+    if (report.findings && report.findings.length > 0) {
+      const ul = el('ul', { class: 'list' });
+      for (const f of report.findings) {
+        const loc = f.path ? ' (' + f.path + (f.line ? ':' + f.line : '') + ')' : '';
+        ul.appendChild(el('li', { text: '[' + f.severity + '] ' + f.code + loc + ': ' + f.message + ' — ' + f.remediation }));
+      }
+      host.appendChild(ul);
+    }
+    if (markdown) {
+      host.appendChild(el('pre', { class: 'code', text: markdown }));
+    }
+  };
+  async function loadDevAudit() {
+    const form = $('#dev-audit-form');
+    if (!form) return;
+    const data = new FormData(form);
+    const params = new URLSearchParams();
+    const p = String(data.get('path') || '').trim();
+    const k = String(data.get('kind') || '').trim();
+    if (p) params.set('path', p);
+    if (k) params.set('kind', k);
+    try {
+      const report = await api('/dev/inspect' + (params.toString() ? '?' + params.toString() : ''));
+      renderDevReport(report, null);
+    } catch (err) {
+      const host = $('#dev-report');
+      if (host) host.textContent = '检查失败：' + (err && err.message ? err.message : String(err));
+    }
+  }
+  const fnToolsForm = $('#fn-tools-form');
+  async function loadFunctionTools() {
+    const host = $('#fn-tools-list');
+    if (!host) return;
+    try {
+      const proj = await api('/function-tools');
+      const cb = $('#fn-tools-enabled');
+      const docs = $('#fn-tools-docs');
+      if (cb) cb.checked = Boolean(proj.config && proj.config.enabled);
+      if (docs) docs.value = ((proj.config && proj.config.documents) || []).join(', ');
+      host.textContent = '';
+      if (!proj.tools || proj.tools.length === 0) {
+        host.appendChild(el('p', { class: 'muted', text: proj.config && proj.config.enabled ? '当前无已投影函数（请检查文稿路径或静态检查诊断）。' : '尚未启用函数工具投影（默认关闭，需显式 opt-in）。' }));
+      } else {
+        const ul = el('ul', { class: 'list' });
+        for (const item of proj.tools) {
+          ul.appendChild(el('li', { text: item.toolName + ' → ' + item.target + ' ' + item.signature + ' [effects: ' + ((item.effects || []).join(', ') || 'none') + '] (' + item.sourceDigest.slice(0, 19) + ')' }));
+        }
+        host.appendChild(ul);
+      }
+      if (proj.warnings && proj.warnings.length > 0) {
+        host.appendChild(el('p', { class: 'muted', text: '提示：' + proj.warnings.join('；') }));
+      }
+    } catch (err) {
+      host.textContent = '加载函数投影失败：' + (err && err.message ? err.message : String(err));
+    }
+  }
+  if (fnToolsForm) {
+    fnToolsForm.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      const cb = $('#fn-tools-enabled');
+      const docsRaw = String(($('#fn-tools-docs') && $('#fn-tools-docs').value) || '');
+      const documents = docsRaw.split(',').map((s) => s.trim()).filter(Boolean);
+      try {
+        await api('/function-tools', {
+          method: 'POST',
+          body: JSON.stringify({ confirm: true, enabled: Boolean(cb && cb.checked), documents }),
+        });
+        await loadFunctionTools();
+      } catch (err) {
+        const host = $('#fn-tools-list');
+        if (host) host.textContent = '保存失败：' + (err && err.message ? err.message : String(err));
+      }
+    });
+  }
+  const devAuditForm = $('#dev-audit-form');
+  if (devAuditForm) {
+    devAuditForm.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      await loadDevAudit();
+    });
+  }
+  const devVerifyBtn = $('#dev-verify-btn');
+  if (devVerifyBtn) {
+    devVerifyBtn.addEventListener('click', async (event) => {
+      const form = $('#dev-audit-form');
+      const data = form ? new FormData(form) : new FormData();
+      try {
+        await runLongTask({
+          label: '正在运行组件合规验证与 CLI Analysis 3 正反例检查',
+          immediate: true,
+          button: event.currentTarget,
+          pendingText: '验证中…',
+          work: async () => {
+            const ev = await api('/dev/verify', {
+              method: 'POST',
+              body: JSON.stringify({
+                path: String(data.get('path') || '').trim() || undefined,
+                kind: String(data.get('kind') || '').trim() || undefined,
+              }),
+            });
+            renderDevReport(ev.compliance, ev.markdown);
+          },
+        });
+      } catch (err) {
+        const host = $('#dev-report');
+        if (host) host.textContent = '验证失败：' + (err && err.message ? err.message : String(err));
+      }
+    });
+  }
+  const devScaffoldForm = $('#dev-scaffold-form');
+  if (devScaffoldForm) {
+    devScaffoldForm.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      const data = new FormData(event.currentTarget);
+      const kind = String(data.get('kind') || '');
+      const name = String(data.get('name') || '').trim();
+      if (!confirm('确认在工作区新建 ' + kind + ' 组件骨架 "' + name + '"？')) return;
+      try {
+        const created = await api('/dev/scaffold', {
+          method: 'POST',
+          body: JSON.stringify({
+            confirm: true,
+            kind,
+            name,
+            directory: String(data.get('directory') || '').trim() || undefined,
+            description: String(data.get('description') || '').trim() || undefined,
+            domain: String(data.get('domain') || '').trim() || undefined,
+          }),
+        });
+        const out = $('#dev-scaffold-result');
+        if (out) out.textContent = '已生成 ' + created.kind + ' 组件于 ' + created.relative_root + '：' + created.files.join(', ');
+        if (devAuditForm) {
+          const pathInput = devAuditForm.querySelector('input[name="path"]');
+          if (pathInput) pathInput.value = created.relative_root;
+          await loadDevAudit();
+        }
+      } catch (err) {
+        const out = $('#dev-scaffold-result');
+        if (out) out.textContent = '生成失败：' + (err && err.message ? err.message : String(err));
+      }
+    });
+  }
+
+  const renderProjectKnowledgeStatus = (data, label) => {
+    const host = $('#pk-status');
+    if (!host) return;
+    host.textContent = '';
+    const db = data.database || (data.ok ? 'current' : 'error');
+    host.appendChild(el('strong', { text: label + ' · 范围：' + (data.scope || '.') + ' · 数据库：' + db + (data.snapshot_digest ? ' · ' + data.snapshot_digest.slice(0, 19) : '') }));
+    if (data.error) {
+      host.appendChild(el('p', { class: 'muted', text: '错误 [' + data.error.code + ']：' + data.error.message }));
+    }
+    if (data.diagnostics && data.diagnostics.length > 0) {
+      const ul = el('ul', { class: 'list' });
+      for (const d of data.diagnostics.slice(0, 15)) {
+        ul.appendChild(el('li', { text: '[' + d.category + '/' + d.code + '] ' + (d.path || '(root)') + ': ' + d.message }));
+      }
+      host.appendChild(ul);
+    }
+    if (data.organization_hints && data.organization_hints.length > 0) {
+      host.appendChild(el('p', { class: 'muted', text: '整理提示（仅建议，不会自动改写源码）：' }));
+      const ul = el('ul', { class: 'list' });
+      for (const h of data.organization_hints.slice(0, 10)) {
+        ul.appendChild(el('li', { text: '[' + h.kind + '] ' + h.message }));
+      }
+      host.appendChild(ul);
+    }
+  };
+  const pkCompileBtn = $('#pk-compile-btn');
+  const pkRebuildBtn = $('#pk-rebuild-btn');
+  const pkCheckBtn = $('#pk-check-btn');
+  const pkQueryForm = $('#pk-query-form');
+  const runPkCompile = async (rebuild, button) => {
+    const scope = String(($('#pk-scope') && $('#pk-scope').value) || '.').trim() || '.';
+    try {
+      await runLongTask({
+        label: rebuild ? '正在强制重建项目知识索引' : '正在编译项目知识索引',
+        immediate: true,
+        button,
+        work: async () => {
+          const data = await api('/project-knowledge/compile', { method: 'POST', body: JSON.stringify({ confirm: true, scope, rebuild }) });
+          renderProjectKnowledgeStatus(data, rebuild ? '强制重建完成' : '编译完成');
+        },
+      });
+    } catch (err) {
+      const host = $('#pk-status');
+      if (host) host.textContent = '编译失败：' + (err && err.message ? err.message : String(err));
+    }
+  };
+  if (pkCompileBtn) pkCompileBtn.addEventListener('click', (e) => { void runPkCompile(false, e.currentTarget); });
+  if (pkRebuildBtn) pkRebuildBtn.addEventListener('click', (e) => { void runPkCompile(true, e.currentTarget); });
+  if (pkCheckBtn) {
+    pkCheckBtn.addEventListener('click', async () => {
+      const scope = String(($('#pk-scope') && $('#pk-scope').value) || '.').trim() || '.';
+      try {
+        const data = await api('/project-knowledge/check?scope=' + encodeURIComponent(scope));
+        renderProjectKnowledgeStatus(data, '静态检查完成');
+      } catch (err) {
+        const host = $('#pk-status');
+        if (host) host.textContent = '检查失败：' + (err && err.message ? err.message : String(err));
+      }
+    });
+  }
+  if (pkQueryForm) {
+    pkQueryForm.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      const form = new FormData(event.currentTarget);
+      const scope = String(($('#pk-scope') && $('#pk-scope').value) || '.').trim() || '.';
+      const qs = new URLSearchParams({ q: String(form.get('q') || ''), scope });
+      const kind = String(form.get('kind') || '').trim();
+      const relation = String(form.get('relation') || '').trim();
+      if (kind) qs.set('kind', kind);
+      if (relation) qs.set('relation', relation);
+      if (form.get('reverse')) qs.set('reverse', '1');
+      const host = $('#pk-results');
+      if (!host) return;
+      host.textContent = '检索中…';
+      try {
+        const data = await api('/project-knowledge/query?' + qs.toString());
+        host.textContent = '';
+        if (data.stale) {
+          host.appendChild(el('p', { class: 'muted', text: '当前项目索引已过期（knowledge.database_stale），请先重新编译。' }));
+          return;
+        }
+        if (data.missing) {
+          host.appendChild(el('p', { class: 'muted', text: '项目知识索引尚未建立，请先点击「编译项目知识」。' }));
+          return;
+        }
+        if (!data.hits || data.hits.length === 0) {
+          host.appendChild(el('p', { class: 'muted', text: '未命中任何项目知识节点。' }));
+          return;
+        }
+        const ul = el('ul', { class: 'list' });
+        for (const hit of data.hits) {
+          const li = el('li');
+          li.appendChild(el('strong', { text: '[' + hit.kind + '] ' + hit.disambiguated_label + ' ' }));
+          li.appendChild(el('span', { class: 'muted', text: '(' + (hit.source.digest || '').slice(0, 19) + ') ' }));
+          const openBtn = el('button', { type: 'button', class: 'ghost', text: '在阅读器打开' });
+          openBtn.addEventListener('click', () => {
+            setView('work', 'reader');
+            void openReader({ kind: 'workspace', path: hit.source.workspace_path, theme: readerState.theme || 'light', anchor: hit.location.primary_anchor || '' });
+          });
+          li.appendChild(openBtn);
+          if (hit.callable) {
+            li.appendChild(el('div', { class: 'muted', text: '可执行候选：' + hit.callable.target + ' · ' + hit.callable.signature + ' [mode=' + hit.callable.recommended_mode + ']' }));
+          }
+          if (hit.snippet) {
+            li.appendChild(el('p', { class: 'muted', text: hit.snippet.slice(0, 260) }));
+          }
+          ul.appendChild(li);
+        }
+        host.appendChild(ul);
+      } catch (err) {
+        host.textContent = '项目检索失败：' + (err && err.message ? err.message : String(err));
+      }
+    });
+  }
 
   window.addEventListener('hashchange', () => applyHash(location.hash));
   applyHash(location.hash);

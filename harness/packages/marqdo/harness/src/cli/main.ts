@@ -16,6 +16,7 @@ import type { BootstrapState } from '../bootstrap/manager.ts'
 import type { ReleaseChannel } from '../release/manifest.ts'
 import { NETWORK_PURPOSES } from '../network/policy.ts'
 import type { NetworkPurpose } from '../network/policy.ts'
+import type { ComponentKind } from '../dev/types.ts'
 import { APP_COMMAND, APP_VERSION } from '../version.ts'
 
 /** Output sinks; injectable for tests. */
@@ -152,6 +153,7 @@ Commands:
   report list|show|export|submit|delete|token [...]
   update check|install|rollback|reconcile|notify [...]
   network check|audit [...]
+  dev inspect|check|scaffold|verify [...]
   uninstall --confirm
   help | --version
 
@@ -200,6 +202,8 @@ export async function runProductCli(argv: readonly string[], options: CliOptions
         return await runUpdate(parsed, io, runtime)
       case 'network':
         return await runNetwork(parsed, io, runtime)
+      case 'dev':
+        return await runDev(parsed, io, runtime)
       case 'uninstall':
         return await runUninstall(parsed, io, runtime)
       default:
@@ -539,6 +543,70 @@ async function runNetwork(parsed: ParsedCommand, io: CliIO, runtime: () => Promi
     return 0
   }
   throw new UsageError(`unknown network subcommand: ${subcommand}`)
+}
+
+/** `mqdh dev inspect|check|scaffold|verify`. */
+async function runDev(parsed: ParsedCommand, io: CliIO, runtime: () => Promise<MdhRuntime>): Promise<number> {
+  const subcommand = parsed.subcommand ?? 'inspect'
+  const app = await runtime()
+  const parseKind = (raw: string | undefined): ComponentKind | undefined => {
+    if (raw === undefined) return undefined
+    if (raw === 'tool' || raw === 'std' || raw === 'ext' || raw === 'app') return raw
+    throw new UsageError('--kind must be tool, std, ext, or app')
+  }
+  switch (subcommand) {
+    case 'inspect': {
+      allowFlags(parsed, ['path', 'kind', 'json'])
+      const inspection = await app.dev.inspect(flag(parsed, 'path'), parseKind(flag(parsed, 'kind')))
+      if (booleanFlag(parsed, 'json')) io.stdout(json(inspection))
+      else io.stdout(`kind=${inspection.detectedKind} root=${inspection.relativeRoot} readme=${String(inspection.hasReadme)} agents=${String(inspection.hasAgents)} marker=${String(inspection.hasConventionMarker)} positive=${String(inspection.positiveExamples.length)} negative=${String(inspection.negativeExamples.length)}\n`)
+      return 0
+    }
+    case 'check': {
+      allowFlags(parsed, ['path', 'kind', 'offline', 'json'])
+      const report = await app.dev.check({
+        relativeDir: flag(parsed, 'path'),
+        kind: parseKind(flag(parsed, 'kind')),
+        runCliChecks: !booleanFlag(parsed, 'offline'),
+      })
+      if (booleanFlag(parsed, 'json')) {
+        io.stdout(json(report))
+      } else {
+        io.stdout(`status=${report.status} kind=${report.component_kind} errors=${String(report.summary.errors)} warnings=${String(report.summary.warnings)}\n`)
+        for (const f of report.findings) {
+          io.stdout(`  [${f.severity}] ${f.code}${f.path ? ` (${f.path})` : ''}: ${f.message}\n`)
+        }
+      }
+      return report.status === 'FAIL' ? 1 : 0
+    }
+    case 'scaffold': {
+      allowFlags(parsed, ['kind', 'name', 'dir', 'description', 'domain', 'json'])
+      const kind = parseKind(requireFlag(parsed, 'kind'))
+      if (!kind) throw new UsageError('--kind is required')
+      const name = requireFlag(parsed, 'name')
+      const result = await app.dev.scaffold({
+        kind,
+        name,
+        directory: flag(parsed, 'dir'),
+        description: flag(parsed, 'description'),
+        domain: flag(parsed, 'domain'),
+      })
+      if (booleanFlag(parsed, 'json')) io.stdout(json(result))
+      else io.stdout(`scaffolded ${result.kind} "${result.name}" at ${result.relative_root} (${String(result.files.length)} files)\n`)
+      return 0
+    }
+    case 'verify': {
+      allowFlags(parsed, ['path', 'kind', 'json'])
+      const evidence = await app.dev.verify({
+        relativeDir: flag(parsed, 'path'),
+        kind: parseKind(flag(parsed, 'kind')),
+      })
+      io.stdout(booleanFlag(parsed, 'json') ? json(evidence) : evidence.markdown)
+      return evidence.status === 'FAIL' ? 1 : 0
+    }
+    default:
+      throw new UsageError(`unknown dev subcommand: ${subcommand}`)
+  }
 }
 
 /** `mqdh uninstall`. */

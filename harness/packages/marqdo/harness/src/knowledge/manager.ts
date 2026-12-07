@@ -715,6 +715,7 @@ export class KnowledgeManager {
       valueRender: string | null
       mode: string
       environmentId: string | null
+      ruleSource?: string | null | undefined
     }
   }): Promise<{ collection: KnowledgeCollection; imported: readonly KnowledgeSource[] }> {
     const title = input.title.trim()
@@ -737,6 +738,7 @@ export class KnowledgeManager {
       '## 可执行资产',
       '',
       `- 文稿：\`${input.source.document}\``,
+      ...(input.source.ruleSource ? [`- 规则依据：\`${input.source.ruleSource}\``] : []),
       `- 文稿摘要：\`${input.source.documentDigest}\``,
       `- Analysis：\`${input.source.analysisDigest}\``,
       `- 函数：\`${input.source.functionName ?? 'run'}\``,

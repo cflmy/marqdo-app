@@ -59,6 +59,7 @@ function readPackage(dir: string, fallbackName: string): PluginPackage | undefin
 /** Package lookup shared by metadata consumers in one profile process. */
 export class PluginPackages extends Service {
   private packages = new Map<string, PluginPackage | undefined>()
+  private metas = new Map<string, PluginLocalizedMeta | undefined>()
   private readonly interception: RuntimeInterception | undefined
   private disposeWorkerResolution: (() => void) | undefined
   private current: RuntimeResolution | undefined
@@ -93,6 +94,7 @@ export class PluginPackages extends Service {
     this.interception.replace(successor)
     this.current = successor
     this.packages = new Map()
+    this.metas = new Map()
     this.disposeWorkerResolution?.()
     this.disposeWorkerResolution = registerWorkerResolution(successor)
   }
@@ -135,8 +137,48 @@ export class PluginPackages extends Service {
    * @returns local display metadata or its diagnostic; undefined for non-package requests or absent metadata.
    */
   metaOf(specifier: string, parentURL: string): PluginLocalizedMeta | undefined {
-    return readPluginMeta(specifier, parentURL)
+    const key = `${parentURL}\0${specifier}`
+    if (!this.metas.has(key)) {
+      let pkg: PluginPackage | undefined
+      try {
+        pkg = this.packageOf(specifier, parentURL)
+      } catch (_malformedManifest) {
+        // Malformed package.json falls through so readPluginMeta reports its structured diagnostic.
+        pkg = undefined
+      }
+      if (pkg !== undefined && !packageCanExportMeta(pkg.manifest, specifier, pkg.name)) {
+        this.metas.set(key, undefined)
+      } else {
+        this.metas.set(key, readPluginMeta(specifier, parentURL))
+      }
+    }
+    return this.metas.get(key)
   }
+}
+
+/**
+ * Fast exact pre-check against a package's static `exports` map to avoid throwing
+ * hundreds of ERR_PACKAGE_PATH_NOT_EXPORTED exceptions through Node's ESM resolver
+ * for internal plugins that declare no locale, manifest, or icon exports.
+ */
+function packageCanExportMeta(manifest: Record<string, unknown>, specifier: string, packageName: string): boolean {
+  const exportsField = manifest.exports
+  if (exportsField === undefined || exportsField === null) return true
+  if (typeof exportsField === 'string') return false
+  if (typeof exportsField !== 'object' || Array.isArray(exportsField)) return true
+  const keys = Object.keys(exportsField as Record<string, unknown>)
+  if (keys.length === 0) return false
+  // Condition-only exports (e.g. `{ import: "./lib/index.js" }`) export no subpaths.
+  if (!keys.some(k => k.startsWith('.'))) return false
+  // Any pattern export (`*`) could match locale/icon/package.json; let Node resolve it.
+  if (keys.some(k => k.includes('*'))) return true
+  const subpath = specifier === packageName ? '' : specifier.slice(packageName.length)
+  const candidates = [
+    `.${subpath}/locale/en.json`,
+    `.${subpath}/icon`,
+    ...(subpath === '' ? ['./package.json'] : []),
+  ]
+  return candidates.some(candidate => Object.hasOwn(exportsField, candidate))
 }
 
 function packageDirFromParent(name: string, parentURL: string): string | undefined {

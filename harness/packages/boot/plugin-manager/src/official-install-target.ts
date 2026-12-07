@@ -11,6 +11,25 @@ function manifestAt(file: string): WorkspaceManifest {
   return JSON.parse(readFileSync(file, 'utf8')) as WorkspaceManifest
 }
 
+/** Workspace package index cached for the duration of a single bundle listing pass. */
+export type WorkspacePackageIndex = Map<string, readonly { readonly file: string; readonly manifest: WorkspaceManifest }[]>
+
+function workspaceIndexFor(root: string, cache?: Map<string, WorkspacePackageIndex>): WorkspacePackageIndex {
+  const existing = cache?.get(root)
+  if (existing !== undefined) return existing
+  const byName = new Map<string, { file: string; manifest: WorkspaceManifest }[]>()
+  for (const rel of globSync('packages/*/*/package.json', { cwd: root })) {
+    const file = join(root, rel)
+    const manifest = manifestAt(file)
+    if (typeof manifest.name !== 'string') continue
+    const list = byName.get(manifest.name)
+    if (list === undefined) byName.set(manifest.name, [{ file, manifest }])
+    else list.push({ file, manifest })
+  }
+  cache?.set(root, byName)
+  return byName
+}
+
 /**
  * Offer a source checkout link or an exact published package version. Source installations are
  * identified by the real CLI manifest and its unpacked workspace dependencies, including Desktop's
@@ -18,10 +37,16 @@ function manifestAt(file: string): WorkspaceManifest {
  * @param name - Official catalog package name.
  * @param installAnchor - Running application's DSH package.json, possibly reached through a symlink.
  * @param version - Running DSH version used by its release family.
+ * @param workspaceCache - Optional per-request cache of scanned workspace packages.
  * @returns An ordinary package-manager spec and its package version.
  * @throws when a source installation lacks its workspace package, bundle patch, or built runtime.
  */
-export function officialBundleInstallTarget(name: string, installAnchor: string, version: string): { spec: string; version: string } {
+export function officialBundleInstallTarget(
+  name: string,
+  installAnchor: string,
+  version: string,
+  workspaceCache?: Map<string, WorkspacePackageIndex>,
+): { spec: string; version: string } {
   const anchor = realpathSync(installAnchor)
   const installation = manifestAt(anchor)
   const source = installation.name === '@deepseek-ai/dsh'
@@ -33,9 +58,7 @@ export function officialBundleInstallTarget(name: string, installAnchor: string,
     || manifestAt(join(root, 'package.json')).name !== '@deepseek-ai/dsh-root') {
     throw new Error(`Official bundle ${name}: source DSH installation ${anchor} requires its complete workspace checkout`)
   }
-  const matches = globSync('packages/*/*/package.json', { cwd: root })
-    .map(file => ({ file: join(root, file), manifest: manifestAt(join(root, file)) }))
-    .filter(entry => entry.manifest.name === name)
+  const matches = workspaceIndexFor(root, workspaceCache).get(name) ?? []
   const selected = matches[0]
   if (matches.length !== 1 || selected === undefined) {
     throw new Error(`Official bundle ${name}: expected one workspace package in ${root}, found ${matches.length}; restore the checkout and run pnpm install`)

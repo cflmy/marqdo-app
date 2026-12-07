@@ -10,7 +10,7 @@
  * @module marqdo-app-harness/launcher
  */
 
-import { access, chmod, mkdir, readFile, rmdir, symlink, unlink, writeFile } from 'node:fs/promises'
+import { access, chmod, mkdir, readFile, readlink, rmdir, symlink, unlink, writeFile } from 'node:fs/promises'
 import { constants, existsSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
@@ -19,7 +19,7 @@ import { spawn } from 'node:child_process'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const root = resolve(here, '..')
-const productCommands = new Set(['bootstrap', 'status', 'doctor', 'repair', 'report', 'update', 'network', 'uninstall', 'help'])
+const productCommands = new Set(['bootstrap', 'status', 'doctor', 'repair', 'report', 'update', 'network', 'dev', 'uninstall', 'help'])
 
 // A packaged offline runtime pack makes first-run bootstrap usable without a
 // network round trip; an explicit environment value still wins.
@@ -82,14 +82,19 @@ async function ensureProfile(dshHome) {
   if (current !== `${JSON.stringify(manifest, null, 2)}\n`) {
     await writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, { mode: 0o600 })
   }
-  // Bundle packages are resolved from the profile's own node_modules. Removing
-  // a stale link first keeps a moved checkout from loading old code.
+  // Bundle packages are resolved from the profile's own node_modules. Only
+  // replace a link when missing or pointing to a different checkout so normal
+  // startups avoid unnecessary symlink/junction churn.
   for (const [name, target] of [
     ['mqdh-bundle', join(root, 'packages', 'marqdo', 'bundle')],
     ['mqdh-harness', join(root, 'packages', 'marqdo', 'harness')],
     ['mqdh-ui', join(root, 'packages', 'marqdo', 'ui')],
   ]) {
     const link = join(nodeModules, name)
+    const currentTarget = await readlink(link).catch(() => null)
+    if (currentTarget !== null && resolve(dirname(link), currentTarget) === resolve(target)) {
+      continue
+    }
     // Junctions are the unprivileged Windows directory link; symbolic links
     // require Developer Mode or elevation there.
     const kind = process.platform === 'win32' ? 'junction' : 'dir'
@@ -129,17 +134,29 @@ async function main() {
   })
 }
 
+/** Resolve a harness subpath module, preferring precompiled lib/*.mjs over raw src/*.ts. */
+async function resolveHarnessModule(compiledCandidates, sourceFallback) {
+  const harnessDir = join(root, 'packages', 'marqdo', 'harness')
+  for (const rel of compiledCandidates) {
+    const full = join(harnessDir, rel)
+    if (existsSync(full)) return full
+  }
+  return join(harnessDir, sourceFallback)
+}
+
 /** Product commands run without booting the DSH profile. */
 async function productMain(args) {
   // The packaged tree carries the source identity used by diagnostic reports.
   const sourceSha = await readFile(join(root, 'SOURCE_SHA'), 'utf8').catch(() => '')
   if (sourceSha.trim() !== '') process.env.MQDH_SOURCE_SHA ??= sourceSha.trim()
   if (args[0] === '--version' || args[0] === '-V') {
-    const { APP_VERSION } = await import(pathToFileURL(join(root, 'packages', 'marqdo', 'harness', 'src', 'version.ts')).href)
+    const versionMod = await resolveHarnessModule(['lib/version.mjs', 'lib/version.js'], 'src/version.ts')
+    const { APP_VERSION } = await import(pathToFileURL(versionMod).href)
     process.stdout.write(`mqdh ${APP_VERSION}\n`)
     return 0
   }
-  const { runProductCli } = await import(pathToFileURL(join(root, 'packages', 'marqdo', 'harness', 'src', 'cli', 'main.ts')).href)
+  const cliMod = await resolveHarnessModule(['lib/cli/main.mjs', 'lib/cli/main.js', 'lib/main.mjs', 'lib/main.js'], 'src/cli/main.ts')
+  const { runProductCli } = await import(pathToFileURL(cliMod).href)
   return await runProductCli(args)
 }
 

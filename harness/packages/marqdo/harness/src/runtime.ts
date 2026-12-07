@@ -26,7 +26,10 @@ import { grantArguments, MarqdoCli } from './execution/cli.ts'
 import type { CheckedDocument, ExecutedDocument, Grants, SandboxMode } from './execution/cli.ts'
 import { formatSignature } from './execution/analysis.ts'
 import type { AnalysisFunction } from './execution/analysis.ts'
+import { functionDefaultsMap, functionParamsJsonSchema, qualifiedFunctionName } from './execution/call-adapter.ts'
+import { extractSectionSummary, FunctionToolRegistry } from './execution/function-tools.ts'
 import { KnowledgeManager } from './knowledge/manager.ts'
+import { ProjectKnowledgeWorkbench } from './knowledge/project.ts'
 import { readProjectDependencies } from './ecosystem/project.ts'
 import type { ProjectDependencyStatus } from './ecosystem/project.ts'
 import { EgressClient } from './network/client.ts'
@@ -42,6 +45,7 @@ import { targetTriple } from './platform/detect.ts'
 import { APP_VERSION } from './version.ts'
 import type { KnowledgeSearchResult } from './knowledge/manager.ts'
 import { ensureWorkspace, listDocuments, resolveDocument } from './workspace.ts'
+import { DevWorkbenchService } from './dev/service.ts'
 
 /** Product configuration accepted from the profile row. */
 export interface MdhConfig {
@@ -67,6 +71,11 @@ export interface FunctionCandidate {
   readonly summary: string
   readonly availability: 'available' | 'unavailable'
   readonly source: 'analysis' | 'knowledge' | 'ecosystem'
+  readonly target?: string | undefined
+  readonly effects?: readonly string[] | undefined
+  readonly param_schema?: Record<string, unknown> | undefined
+  readonly defaults?: Record<string, unknown> | undefined
+  readonly doc_summary?: string | undefined
 }
 
 /** Result of reading an exact candidate. */
@@ -117,9 +126,12 @@ export class MdhRuntime {
   readonly bootstrap: BootstrapManager
   readonly updater: AppUpdater
   readonly knowledge: KnowledgeManager
+  readonly projectKnowledge: ProjectKnowledgeWorkbench
   readonly reader: ReaderService
   readonly evidence: EvidenceStore
   readonly scopes: ScopedStepStore
+  readonly dev: DevWorkbenchService
+  readonly functionTools: FunctionToolRegistry
   readonly #cliCache = new Map<string, { cli: MarqdoCli }>()
   readonly #analysisCache = new Map<string, CheckedDocument>()
 
@@ -155,6 +167,14 @@ export class MdhRuntime {
     })
     this.evidence = new EvidenceStore(layout.runs)
     this.scopes = new ScopedStepStore(join(layout.evidence, 'scopes'))
+    this.dev = new DevWorkbenchService({
+      workspace: () => this.workspace,
+      cli: () => this.cli(),
+    })
+    this.functionTools = new FunctionToolRegistry({
+      workspace: () => this.workspace,
+      check: relativePath => this.check(relativePath),
+    })
     this.knowledge = new KnowledgeManager({
       layout,
       cli: () => this.cli(),
@@ -162,6 +182,17 @@ export class MdhRuntime {
         const environment = await this.ecosystem.current()
         return environment ? join(this.layout.environments, environment.id, environment.tool_home) : undefined
       },
+    })
+    this.projectKnowledge = new ProjectKnowledgeWorkbench({
+      workspace: () => this.workspace,
+      cli: () => this.cli(),
+      toolHome: async () => {
+        const environment = await this.ecosystem.current()
+        return environment ? join(this.layout.environments, environment.id, environment.tool_home) : undefined
+      },
+      checkDocument: relativePath => this.check(relativePath),
+      knowledge: this.knowledge,
+      evidence: this.evidence,
     })
     this.reader = new ReaderService({
       layout,
@@ -432,20 +463,28 @@ export class MdhRuntime {
         continue
       }
       analyzed++
+      const sourceText = await readFile(join(this.workspace, document.relative), 'utf8').catch(() => '')
       for (const fn of checked.analysis.functions) {
         const signature = formatSignature(fn)
-        const haystack = `${fn.localName} ${fn.namespace ?? ''} ${signature}`.toLocaleLowerCase()
+        const qName = qualifiedFunctionName(fn)
+        const docSummary = extractSectionSummary(sourceText, fn.span?.start ?? null, fn.span?.end ?? null)
+        const haystack = `${fn.localName} ${fn.namespace ?? ''} ${signature} ${docSummary}`.toLocaleLowerCase()
         if (!needle || haystack.includes(needle)) {
           const span = fn.span
           candidates.push({
             id: `workspace:${document.relative}#${span?.start ?? 0}-${span?.end ?? 0}@${checked.sourceDigest}`,
             kind: 'function',
-            title: fn.namespace ? `${fn.namespace}.${fn.localName}` : fn.localName,
+            title: qName,
             signature,
             location: `${document.relative}:${span?.start ?? 0}-${span?.end ?? 0}`,
-            summary: `Marqdo function in ${document.relative}; effects: ${fn.effects.join(', ') || 'none declared'}`,
+            summary: `${docSummary ? `${docSummary} — ` : ''}Marqdo function in ${document.relative}; effects: ${fn.effects.join(', ') || 'none declared'}`,
             availability: 'available',
             source: 'analysis',
+            target: `${document.relative}#${qName}`,
+            effects: fn.effects,
+            param_schema: functionParamsJsonSchema(fn),
+            defaults: functionDefaultsMap(fn),
+            ...(docSummary ? { doc_summary: docSummary } : {}),
           })
         }
         if (candidates.length >= limit) return candidates.slice(0, limit)
@@ -484,6 +523,36 @@ export class MdhRuntime {
         digest: described.digest, start: 0, end: described.text.length,
         text: described.text, truncated: described.text.endsWith('…'),
       }
+    }
+    // Support URL-encoded `marqdo-knowledge` unit ids (`["unit","<relPath>",...]`) safely within workspace.
+    if (id.startsWith('%5B') || id.startsWith('[')) {
+      let decoded = id
+      try {
+        decoded = decodeURIComponent(id)
+      } catch {
+        throw new Error(`unsupported candidate id: ${id}`)
+      }
+      let parsed: unknown
+      try {
+        parsed = JSON.parse(decoded)
+      } catch {
+        throw new Error(`unsupported candidate id: ${id}`)
+      }
+      if (Array.isArray(parsed) && parsed[0] === 'unit' && typeof parsed[1] === 'string' && parsed[1] !== '') {
+        const rel = parsed[1]
+        const absolute = await resolveDocument(this.workspace, rel)
+        const digest = await digestFile(absolute)
+        const bytes = await readFile(absolute)
+        const maxBytes = Math.max(1, Math.min(options.maxBytes ?? 12 * 1024, 128 * 1024))
+        const start = Math.max(0, Math.min(options.start ?? 0, bytes.byteLength))
+        const end = Math.max(start, Math.min(options.end ?? start + maxBytes, bytes.byteLength, start + maxBytes))
+        return {
+          id, kind: 'workspace', source_ref: `workspace:${rel}`, digest,
+          start, end, text: bytes.subarray(start, end).toString('utf8'),
+          truncated: end < bytes.byteLength,
+        }
+      }
+      throw new Error(`unsupported candidate id: ${id}`)
     }
     if (!id.startsWith('workspace:')) throw new Error(`unsupported candidate id: ${id}`)
     const body = id.slice('workspace:'.length)

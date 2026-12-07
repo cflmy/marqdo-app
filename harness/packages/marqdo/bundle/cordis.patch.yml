@@ -18,6 +18,10 @@
 - id: plugin-manager
   config:
     allowPackageInstall: false
+    detailNpmFileSources:
+      - npmmirror
+      - jsdelivr
+      - unpkg
 - id: tool-plugin-manager
   disabled: true
 - id: creation-recommendations

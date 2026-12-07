@@ -22,6 +22,8 @@ import { parseSourceConfig } from '../market/config.ts'
 import { MarketError } from '../market/errors.ts'
 import { ReaderError } from '../reader/errors.ts'
 import { ScopeError } from '../execution/scope.ts'
+import { ProjectKnowledgeError } from '../knowledge/project.ts'
+import type { ComponentKind } from '../dev/types.ts'
 import { runProcess } from '../core/process.ts'
 import { APP_CSS, APP_HTML, BRAND_IMAGES, APP_JS } from './assets.ts'
 import { isDirectLoopbackRequest, isLoopbackAuthority, isTrustedAuthority } from './trust.ts'
@@ -174,6 +176,13 @@ function registerRoutes(
       if (error instanceof MarketError) { json(res, 409, { error: error.message, code: error.code }); return }
       if (error instanceof ReaderError) { json(res, 409, { error: error.message, code: error.code }); return }
       if (error instanceof ScopeError) { json(res, 409, { error: error.message, code: error.code }); return }
+      if (error instanceof ProjectKnowledgeError) {
+        const status = error.code === 'knowledge.out_of_scope' || error.code === 'knowledge.invalid_query' ? 400
+          : error.code === 'knowledge.source_missing' || error.code === 'knowledge.scope_missing' ? 404
+            : 409
+        json(res, status, { error: error.message, code: error.code })
+        return
+      }
       const message = error instanceof Error ? error.message : String(error)
       const path = req.url ?? ''
       const area: DiagnosticArea = path.startsWith('/mqdh/api/knowledge') ? 'knowledge'
@@ -895,6 +904,122 @@ async function handleApi(
       json(res, 200, { result, token_saved: tokenSaved })
       return
     }
+  }
+  if (path === '/dev/inspect' && method === 'GET') {
+    const dir = url.searchParams.get('path') ?? undefined
+    const rawKind = url.searchParams.get('kind') ?? undefined
+    const kind = rawKind === 'tool' || rawKind === 'std' || rawKind === 'ext' || rawKind === 'app' ? rawKind : undefined
+    json(res, 200, await runtime.dev.check({ relativeDir: dir, kind, runCliChecks: false }))
+    return
+  }
+  if (path === '/dev/verify' && method === 'POST') {
+    const body = await readJson(req)
+    const dir = typeof body.path === 'string' && body.path.trim() !== '' ? body.path.trim() : undefined
+    const rawKind = typeof body.kind === 'string' ? body.kind : undefined
+    const kind: ComponentKind | undefined = rawKind === 'tool' || rawKind === 'std' || rawKind === 'ext' || rawKind === 'app' ? rawKind : undefined
+    json(res, 200, await runtime.dev.verify({ relativeDir: dir, kind }))
+    return
+  }
+  if (path === '/dev/scaffold' && method === 'POST') {
+    const body = await readJson(req)
+    if (body.confirm !== true) throw new HttpError(400, 'scaffolding requires explicit confirmation')
+    const rawKind = stringField(body, 'kind')
+    if (rawKind !== 'tool' && rawKind !== 'std' && rawKind !== 'ext' && rawKind !== 'app') {
+      throw new HttpError(400, 'kind must be tool, std, ext, or app')
+    }
+    const name = stringField(body, 'name')
+    const directory = typeof body.directory === 'string' && body.directory.trim() !== '' ? body.directory.trim() : undefined
+    const description = typeof body.description === 'string' && body.description.trim() !== '' ? body.description.trim() : undefined
+    const domain = typeof body.domain === 'string' && body.domain.trim() !== '' ? body.domain.trim() : undefined
+    json(res, 201, await runtime.dev.scaffold({ kind: rawKind, name, directory, description, domain }))
+    return
+  }
+  if (path === '/project-knowledge/status' && method === 'GET') {
+    json(res, 200, {
+      tool: await runtime.projectKnowledge.toolStatus(),
+      scopes: await runtime.projectKnowledge.scopes(),
+      outcomes: await runtime.projectKnowledge.auditOutcomes(),
+    })
+    return
+  }
+  if (path === '/project-knowledge/check' && method === 'GET') {
+    const scope = url.searchParams.get('scope') ?? undefined
+    json(res, 200, await runtime.projectKnowledge.check({ scope }))
+    return
+  }
+  if (path === '/project-knowledge/compile' && method === 'POST') {
+    const body = await readJson(req)
+    if (body.confirm !== true) throw new HttpError(400, 'compiling project knowledge requires explicit confirmation')
+    const scope = typeof body.scope === 'string' && body.scope.trim() !== '' ? body.scope.trim() : undefined
+    json(res, 200, await runtime.projectKnowledge.compile({ scope, rebuild: body.rebuild === true }))
+    return
+  }
+  if (path === '/project-knowledge/query' && method === 'GET') {
+    const q = url.searchParams.get('q') ?? ''
+    if (q.trim() === '') throw new HttpError(400, 'missing q')
+    const scope = url.searchParams.get('scope') ?? undefined
+    const kind = url.searchParams.get('kind') ?? undefined
+    const relation = url.searchParams.get('relation') ?? undefined
+    const reverse = url.searchParams.get('reverse') === '1' || url.searchParams.get('reverse') === 'true'
+    const exact = url.searchParams.get('exact') === '1' || url.searchParams.get('exact') === 'true'
+    const snapshot = url.searchParams.get('snapshot') === '1' || url.searchParams.get('snapshot') === 'true'
+    const rawDepth = url.searchParams.get('depth')
+    const depth = rawDepth !== null && rawDepth !== '' ? Number.parseInt(rawDepth, 10) : undefined
+    const rawLimit = url.searchParams.get('limit')
+    const limit = rawLimit !== null && rawLimit !== '' ? Number.parseInt(rawLimit, 10) : undefined
+    const rawSlice = url.searchParams.get('slice')
+    const slice = rawSlice === 'document' || rawSlice === 'execution' || rawSlice === 'hybrid' ? rawSlice : undefined
+    json(res, 200, await runtime.projectKnowledge.query({
+      scope,
+      query: q,
+      kind,
+      relation,
+      reverse,
+      exact,
+      snapshot,
+      depth: Number.isFinite(depth) ? depth : undefined,
+      limit: Number.isFinite(limit) ? limit : undefined,
+      slice,
+    }))
+    return
+  }
+  if (path === '/project-knowledge/links' && method === 'GET') {
+    const docPath = url.searchParams.get('path') ?? ''
+    if (docPath.trim() === '') throw new HttpError(400, 'missing path')
+    const scope = url.searchParams.get('scope') ?? undefined
+    json(res, 200, await runtime.projectKnowledge.documentLinks({ scope, path: docPath }))
+    return
+  }
+  if (path === '/project-knowledge/save-outcome' && method === 'POST') {
+    const body = await readJson(req)
+    if (body.confirm !== true) throw new HttpError(400, 'saving a reviewed outcome requires explicit confirmation')
+    const runId = stringField(body, 'run_id')
+    const title = stringField(body, 'title')
+    const applicability = stringField(body, 'applicability')
+    const ruleSource = typeof body.rule_source === 'string' && body.rule_source.trim() !== '' ? body.rule_source.trim() : undefined
+    const notes = typeof body.notes === 'string' && body.notes.trim() !== '' ? body.notes.trim() : undefined
+    json(res, 201, await runtime.projectKnowledge.saveReviewedOutcome({ runId, title, applicability, ruleSource, notes }))
+    return
+  }
+  if (path === '/project-knowledge/outcomes' && method === 'GET') {
+    json(res, 200, { outcomes: await runtime.projectKnowledge.auditOutcomes() })
+    return
+  }
+  if (path === '/function-tools' && method === 'GET') {
+    json(res, 200, await runtime.functionTools.project())
+    return
+  }
+  if (path === '/function-tools' && method === 'POST') {
+    const body = await readJson(req)
+    if (body.confirm !== true) throw new HttpError(400, 'updating function tool projection requires explicit confirmation')
+    const enabled = body.enabled === true
+    const documents = Array.isArray(body.documents)
+      ? body.documents.filter((item): item is string => typeof item === 'string')
+      : []
+    const maxTools = typeof body.maxTools === 'number' ? body.maxTools : undefined
+    await runtime.functionTools.writeConfig({ enabled, documents, maxTools })
+    json(res, 200, await runtime.functionTools.project())
+    return
   }
   if (path === '/document' && method === 'GET') {
     const documentPath = url.searchParams.get('path') ?? ''

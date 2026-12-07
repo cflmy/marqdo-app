@@ -10,10 +10,18 @@
  */
 
 import { isAbsolute, join, relative } from 'node:path'
-import { isFile } from '../core/fsx.ts'
+import { digestFile, isFile } from '../core/fsx.ts'
 import type { MdhRuntime } from '../runtime.ts'
-import type { CheckedDocument } from '../execution/cli.ts'
+import type { CheckedDocument, Grants, SandboxMode } from '../execution/cli.ts'
 import { formatSignature } from '../execution/analysis.ts'
+import {
+  functionDefaultsMap,
+  functionParamsJsonSchema,
+  parseCallTarget,
+  prepareFunctionCall,
+  qualifiedFunctionName,
+} from '../execution/call-adapter.ts'
+import type { ComponentKind } from '../dev/types.ts'
 import type { Context } from '@deepseek-ai/cordis'
 
 /** Approval outcome from the capability host. */
@@ -196,8 +204,15 @@ export function createTools(ctx: Context, runtime: MdhRuntime): MdhToolDefinitio
           source_digest: checked.sourceDigest,
           analysis_digest: checked.analysis.digest,
           functions: checked.analysis.functions.map(fn => ({
-            id: fn.id, name: fn.namespace ? `${fn.namespace}.${fn.localName}` : fn.localName,
-            signature: formatSignature(fn), effects: fn.effects, span: fn.span,
+            id: fn.id,
+            name: qualifiedFunctionName(fn),
+            target: `${args.path}#${qualifiedFunctionName(fn)}`,
+            signature: formatSignature(fn),
+            parameters: fn.parameters,
+            param_schema: functionParamsJsonSchema(fn),
+            defaults: functionDefaultsMap(fn),
+            effects: fn.effects,
+            span: fn.span,
           })),
           diagnostics,
         }
@@ -464,10 +479,528 @@ export function createTools(ctx: Context, runtime: MdhRuntime): MdhToolDefinitio
     },
   })
 
-  return [find, read, check, program, ecosystem, knowledgeSearch]
+  /** Snapshot workspace `marqdo.lock` digest (or null when absent). */
+  async function readLockDigest(): Promise<string | null> {
+    try {
+      return await digestFile(join(runtime.workspace, 'marqdo.lock'))
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null
+      throw error
+    }
+  }
+
+  /** Snapshot active runtime environment identity for drift detection across approval. */
+  async function readEnvironmentIdentity(sessionId: string | null): Promise<{ readonly id: string | null; readonly bin: string | null }> {
+    const [environment, cli] = await Promise.all([
+      runtime.ecosystem.resolveForSession(sessionId).catch(() => undefined),
+      runtime.cli(sessionId).catch(() => undefined),
+    ])
+    return { id: environment?.id ?? null, bin: cli?.bin ?? null }
+  }
+
+  /** Shared execution path for structured `marqdo_call` and projected `.mq.md` function tools. */
+  async function executeStructuredCall(
+    toolName: string,
+    args: {
+      readonly target: string
+      readonly params?: Record<string, unknown> | undefined
+      readonly mode?: SandboxMode | undefined
+      readonly grants?: Record<string, unknown> | undefined
+      readonly rule_source?: string | undefined
+      readonly expectedSourceDigest?: string | undefined
+      readonly expectedAnalysisDigest?: string | undefined
+      readonly expectedLockDigest?: string | null | undefined
+      readonly expectedEnvironmentId?: string | null | undefined
+    },
+    exec: ToolExec,
+  ): Promise<Record<string, unknown>> {
+    const sessionId = exec.agent?.id ?? null
+    let parsedTarget
+    try {
+      parsedTarget = parseCallTarget(args.target)
+    } catch (error) {
+      return { status: 'invalid_call', executed: false, error: error instanceof Error ? error.message : String(error) }
+    }
+    let checked: CheckedDocument
+    try {
+      checked = await runtime.check(parsedTarget.relativePath, { sessionId })
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      return { status: 'check_failed', executed: false, error: message }
+    }
+    if (args.expectedSourceDigest && args.expectedSourceDigest !== checked.sourceDigest) {
+      return {
+        status: 'stale_signature',
+        executed: false,
+        error: `Document ${parsedTarget.relativePath} changed since tool projection`
+          + ` (expected ${args.expectedSourceDigest}, current ${checked.sourceDigest}); refresh before calling.`,
+        current_source_digest: checked.sourceDigest,
+      }
+    }
+    if (args.expectedAnalysisDigest && args.expectedAnalysisDigest !== checked.analysis.digest) {
+      return {
+        status: 'source_changed',
+        executed: false,
+        error: `Analysis digest changed for ${parsedTarget.relativePath}`
+          + ` (expected ${args.expectedAnalysisDigest}, current ${checked.analysis.digest}); re-check before calling.`,
+        current_analysis_digest: checked.analysis.digest,
+      }
+    }
+    const lockBefore = await readLockDigest()
+    if (args.expectedLockDigest !== undefined && args.expectedLockDigest !== lockBefore) {
+      return {
+        status: 'dependency_changed',
+        executed: false,
+        error: `Project dependency lock changed (expected ${args.expectedLockDigest ?? 'none'}, current ${lockBefore ?? 'none'});`
+          + ' re-verify dependencies before calling.',
+        current_lock_digest: lockBefore,
+      }
+    }
+    const envBefore = await readEnvironmentIdentity(sessionId)
+    if (args.expectedEnvironmentId !== undefined && args.expectedEnvironmentId !== envBefore.id) {
+      return {
+        status: 'environment_changed',
+        executed: false,
+        error: `Runtime environment changed (expected ${args.expectedEnvironmentId ?? 'none'}, current ${envBefore.id ?? 'none'});`
+          + ' re-confirm environment before calling.',
+        current_environment_id: envBefore.id,
+      }
+    }
+    const rawGrants = args.grants ?? {}
+    const grants: Grants = {
+      read: rawGrants.read as string[] | undefined,
+      write: rawGrants.write as string[] | undefined,
+      net: rawGrants.net as string[] | undefined,
+      env: rawGrants.env as string[] | undefined,
+      process: rawGrants.process as string[] | undefined,
+      random: rawGrants.random === true,
+      foreign: rawGrants.foreign === true,
+    }
+    let prepared
+    try {
+      prepared = prepareFunctionCall({
+        checked,
+        target: parsedTarget,
+        params: args.params,
+        mode: args.mode,
+        grants,
+        ruleSource: args.rule_source,
+      })
+    } catch (error) {
+      return { status: 'preflight_rejected', executed: false, error: error instanceof Error ? error.message : String(error) }
+    }
+    const outcome = await approve(ctx, exec, toolName, prepared.approvalReason)
+    if (outcome !== 'allowed-once') {
+      return { status: 'not_approved', approval: outcome, executed: false, target: `${prepared.relativePath}#${prepared.qualifiedName}` }
+    }
+    // Re-check environment, dependency lock, source and Analysis right before execution.
+    const envAfter = await readEnvironmentIdentity(sessionId)
+    if (envAfter.id !== envBefore.id || envAfter.bin !== envBefore.bin) {
+      return {
+        status: 'environment_changed',
+        executed: false,
+        error: `Runtime environment changed during approval (before=${envBefore.id ?? envBefore.bin ?? 'none'},`
+          + ` after=${envAfter.id ?? envAfter.bin ?? 'none'}); re-confirm before executing.`,
+      }
+    }
+    const lockAfter = await readLockDigest()
+    if (lockAfter !== lockBefore) {
+      return {
+        status: 'dependency_changed',
+        executed: false,
+        error: `Project marqdo.lock changed during approval (before=${lockBefore ?? 'none'}, after=${lockAfter ?? 'none'});`
+          + ' re-confirm before executing.',
+      }
+    }
+    let freshChecked: CheckedDocument
+    try {
+      freshChecked = await runtime.check(prepared.relativePath, { sessionId })
+    } catch (error) {
+      return { status: 'check_failed', executed: false, error: error instanceof Error ? error.message : String(error) }
+    }
+    if (freshChecked.sourceDigest !== checked.sourceDigest || freshChecked.analysis.digest !== checked.analysis.digest) {
+      return {
+        status: 'source_changed',
+        executed: false,
+        error: `Source or Analysis changed during approval for ${prepared.relativePath}; re-confirm before executing.`,
+      }
+    }
+    try {
+      const result = await runtime.execute({
+        relativePath: prepared.relativePath,
+        action: 'call',
+        functionName: prepared.qualifiedName,
+        args: prepared.encodedArgs,
+        mode: prepared.mode,
+        grants: prepared.grants,
+        checked: freshChecked,
+        sessionId,
+      })
+      const observation = result.executed.observation
+      const ok = observation.status === 'completed' && observation.violations.length === 0
+      return {
+        status: ok ? 'completed' : observation.status,
+        executed: true,
+        target: `${prepared.relativePath}#${prepared.qualifiedName}`,
+        rule_source: args.rule_source ?? null,
+        signature: prepared.signature,
+        mode: prepared.mode,
+        value: observation.value ?? null,
+        value_render: result.evidence.result.value_render,
+        run_id: observation.runId ?? null,
+        evidence_id: result.evidence.run_id,
+        source_digest: freshChecked.sourceDigest,
+        analysis_digest: observation.analysisDigest ?? null,
+        lock_digest: lockAfter,
+        environment_id: result.evidence.environment_id,
+        event_count: observation.eventCount,
+        violations: observation.violations,
+        error: observation.error ?? null,
+        stderr: textOf(result.executed.run.stderr, 600),
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      return { status: 'failed', executed: false, error: message }
+    }
+  }
+
+  const callTool = define({
+    name: 'marqdo_call',
+    description: 'Call one checked workspace .mq.md function with natural JSON params (no manual CLI --arg escaping needed). Validates types, required params, defaults and declared effects against Analysis 3 before requesting user approval, executes via marqdo call, and returns validated Observation 1 + evidence_id.',
+    parameters: {
+      properties: {
+        target: { type: 'string', description: 'Target "<path>#<Namespace.function>" or workspace candidate id from marqdo_find' },
+        params: { type: 'object', additionalProperties: true, description: 'Natural JSON map of parameter names to values (Int, Float, Text, Bool, null/None, List, Record)' },
+        mode: { type: 'string', enum: ['pure', 'project', 'strict'], description: 'Optional sandbox mode (pure functions default to pure)' },
+        grants: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            read: { type: 'array', items: { type: 'string' } },
+            write: { type: 'array', items: { type: 'string' } },
+            net: { type: 'array', items: { type: 'string' } },
+            env: { type: 'array', items: { type: 'string' } },
+            process: { type: 'array', items: { type: 'string' } },
+            random: { type: 'boolean' },
+            foreign: { type: 'boolean' },
+          },
+        },
+        rule_source: { type: 'string', description: 'Optional knowledge rule reference shown in the approval prompt' },
+        expected_analysis_digest: { type: 'string', description: 'Optional Analysis 3 digest bound from candidate selection' },
+        expected_lock_digest: { type: ['string', 'null'], description: 'Optional marqdo.lock digest bound from candidate selection' },
+        expected_environment_id: { type: ['string', 'null'], description: 'Optional runtime environment id bound from candidate selection' },
+      },
+      required: ['target'],
+    },
+    outputSchema: {
+      properties: { status: { type: 'string' } },
+      required: ['status'],
+    },
+    execute: async (raw, exec) => {
+      const args = raw as {
+        target: string
+        params?: Record<string, unknown>
+        mode?: SandboxMode
+        grants?: Record<string, unknown>
+        rule_source?: string
+        expected_analysis_digest?: string
+        expected_lock_digest?: string | null
+        expected_environment_id?: string | null
+      }
+      return await executeStructuredCall('marqdo_call', {
+        target: args.target,
+        params: args.params,
+        mode: args.mode,
+        grants: args.grants,
+        rule_source: args.rule_source,
+        expectedAnalysisDigest: args.expected_analysis_digest,
+        expectedLockDigest: args.expected_lock_digest,
+        expectedEnvironmentId: args.expected_environment_id,
+      }, exec)
+    },
+    render: (value) => {
+      const result = value as {
+        status: string
+        target?: string
+        value_render?: string | null
+        evidence_id?: string
+        violations?: string[]
+        error?: unknown
+      }
+      const lines = [`Call${result.target ? ` ${result.target}` : ''} status: ${result.status}`]
+      if (result.value_render) lines.push(`Result: ${result.value_render}`)
+      if (result.violations && result.violations.length > 0) lines.push(`Violations: ${result.violations.join('; ')}`)
+      if (result.error) lines.push(`Error: ${textOf(result.error)}`)
+      if (result.evidence_id) lines.push(`Evidence: ${result.evidence_id}`)
+      return lines.join('\n')
+    },
+  })
+
+  const devInspect = define({
+    name: 'marqdo_dev_inspect',
+    description: 'Inspect a workspace directory for Marqdo ecosystem component development (tool/std/ext/app) and run static compliance checks (minimum file set, AGENTS convention marker, anti-bloat gitlink depth, secret/private-path leak scan, and kind-specific contract checks). Read-only: writes and executes nothing.',
+    parameters: {
+      properties: {
+        path: { type: 'string', description: 'Optional workspace-relative component directory (defaults to workspace root)' },
+        kind: { type: 'string', enum: ['tool', 'std', 'ext', 'app'], description: 'Optional explicit component kind override' },
+      },
+    },
+    outputSchema: {
+      properties: { status: { type: 'string' }, component_kind: { type: 'string' }, findings: { type: 'array', items: { type: 'object', additionalProperties: true } } },
+      required: ['status', 'component_kind', 'findings'],
+    },
+    execute: async (raw) => {
+      const args = raw as { path?: string; kind?: ComponentKind }
+      return await runtime.dev.check({ relativeDir: args.path, kind: args.kind, runCliChecks: false })
+    },
+    render: (value) => {
+      const report = value as {
+        status: string
+        component_kind: string
+        relative_root: string
+        summary?: { errors: number; warnings: number }
+        findings?: { severity: string; code: string; message: string; path?: string }[]
+      }
+      const lines = [
+        `Component audit (${report.component_kind} at ${report.relative_root}): ${report.status} — ${String(report.summary?.errors ?? 0)} error(s), ${String(report.summary?.warnings ?? 0)} warning(s)`,
+      ]
+      for (const finding of (report.findings ?? []).slice(0, 12)) {
+        lines.push(`- [${finding.severity}] ${finding.code}${finding.path ? ` (${finding.path})` : ''}: ${finding.message}`)
+      }
+      return lines.join('\n')
+    },
+  })
+
+  const devScaffold = define({
+    name: 'marqdo_dev_scaffold',
+    description: 'Generate a deterministic, offline, convention-compliant minimal runnable Marqdo component skeleton (tool, std, ext, or app) inside a new workspace subdirectory. Requires user approval before writing files.',
+    parameters: {
+      properties: {
+        kind: { type: 'string', enum: ['tool', 'std', 'ext', 'app'], description: 'Ecosystem component kind' },
+        name: { type: 'string', description: 'Lowercase kebab-case component name (e.g. "rule-checker")' },
+        directory: { type: 'string', description: 'Optional workspace-relative target subdirectory (defaults to name)' },
+        description: { type: 'string', description: 'Short component responsibility summary' },
+        domain: { type: 'string', description: 'Domain name for ext components (defaults to "web")' },
+      },
+      required: ['kind', 'name'],
+    },
+    outputSchema: {
+      properties: { status: { type: 'string' } },
+      required: ['status'],
+    },
+    execute: async (raw, exec) => {
+      const args = raw as { kind: ComponentKind; name: string; directory?: string; description?: string; domain?: string }
+      const targetDir = args.directory?.trim() || args.name
+      const reason = `Scaffold compliant Marqdo ${args.kind} component "${args.name}" into workspace subdirectory "${targetDir}"`
+      const outcome = await approve(ctx, exec, 'marqdo_dev_scaffold', reason)
+      if (outcome !== 'allowed-once') {
+        return { status: 'not_approved', approval: outcome, created: false }
+      }
+      try {
+        const result = await runtime.dev.scaffold(args)
+        return { status: 'created', created: true, ...result }
+      } catch (error) {
+        return { status: 'failed', created: false, error: error instanceof Error ? error.message : String(error) }
+      }
+    },
+    render: (value) => {
+      const res = value as { status: string; kind?: string; relative_root?: string; files?: string[]; error?: string }
+      if (res.error) return `Scaffold failed: ${res.error}`
+      if (res.status !== 'created') return `Scaffold ${res.status}`
+      return `Scaffolded ${res.kind ?? 'component'} at ${res.relative_root ?? '.'} (${String(res.files?.length ?? 0)} files): ${(res.files ?? []).join(', ')}`
+    },
+  })
+
+  const devVerify = define({
+    name: 'marqdo_dev_verify',
+    description: 'Run full ecosystem compliance verification and real marqdo CLI Analysis 3 checks on positive and negative .mq.md examples for a workspace tool/std/ext/app component, returning structured evidence. Requires user approval.',
+    parameters: {
+      properties: {
+        path: { type: 'string', description: 'Optional workspace-relative component directory (defaults to workspace root)' },
+        kind: { type: 'string', enum: ['tool', 'std', 'ext', 'app'], description: 'Optional explicit component kind override' },
+      },
+    },
+    outputSchema: {
+      properties: { status: { type: 'string' } },
+      required: ['status'],
+    },
+    execute: async (raw, exec) => {
+      const args = raw as { path?: string; kind?: ComponentKind }
+      const target = args.path?.trim() || '.'
+      const reason = `Verify Marqdo component at "${target}" (${args.kind ?? 'auto'}) using compliance rules and active marqdo CLI`
+      const outcome = await approve(ctx, exec, 'marqdo_dev_verify', reason)
+      if (outcome !== 'allowed-once') {
+        return { status: 'not_approved', approval: outcome, verified: false }
+      }
+      try {
+        const evidence = await runtime.dev.verify({ relativeDir: args.path, kind: args.kind })
+        return { verified: true, ...evidence }
+      } catch (error) {
+        return { status: 'failed', verified: false, error: error instanceof Error ? error.message : String(error) }
+      }
+    },
+    render: (value) => {
+      const res = value as { status: string; markdown?: string; error?: string }
+      if (res.error) return `Verification failed: ${res.error}`
+      return res.markdown ?? `Verification status: ${res.status}`
+    },
+  })
+
+  const knowledgeWorkbench = define({
+    name: 'marqdo_knowledge_workbench',
+    description: 'Compile, check, query and inspect cross-document links/backlinks and Analysis-verified callable functions in a workspace project knowledge scope using installed marqdo-knowledge. Static and offline: never executes .mq.md documents or modifies source files.',
+    parameters: {
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['status', 'check', 'query', 'links', 'compile', 'audit_outcomes'],
+          description: 'Workbench operation',
+        },
+        scope: { type: 'string', description: 'Workspace-relative project scope directory (defaults to ".")' },
+        query: { type: 'string', description: 'Query text for action="query"' },
+        path: { type: 'string', description: 'Scope-relative document path for action="links"' },
+        kind: { type: 'string', description: 'Optional node kind filter (e.g. "function", "section")' },
+        relation: { type: 'string', description: 'Optional relation filter (e.g. "references")' },
+        reverse: { type: 'boolean', description: 'Traverse relation in reverse direction (backlinks)' },
+        depth: { type: 'integer', minimum: 0, maximum: 6, description: 'Graph expansion depth' },
+        limit: { type: 'integer', minimum: 1, maximum: 50, description: 'Maximum hits' },
+        exact: { type: 'boolean', description: 'Exact match only' },
+        rebuild: { type: 'boolean', description: 'Force full index rebuild for action="compile"' },
+      },
+      required: ['action'],
+    },
+    outputSchema: {
+      properties: { action: { type: 'string' } },
+      required: ['action'],
+    },
+    execute: async (raw) => {
+      const args = raw as {
+        action: 'status' | 'check' | 'query' | 'links' | 'compile' | 'audit_outcomes'
+        scope?: string
+        query?: string
+        path?: string
+        kind?: string
+        relation?: string
+        reverse?: boolean
+        depth?: number
+        limit?: number
+        exact?: boolean
+        rebuild?: boolean
+      }
+      if (args.action === 'status') {
+        return {
+          action: 'status',
+          tool: await runtime.projectKnowledge.toolStatus(),
+          scopes: await runtime.projectKnowledge.scopes(),
+        }
+      }
+      if (args.action === 'check') {
+        return { action: 'check', ...(await runtime.projectKnowledge.check({ scope: args.scope })) }
+      }
+      if (args.action === 'compile') {
+        return { action: 'compile', ...(await runtime.projectKnowledge.compile({ scope: args.scope, rebuild: args.rebuild })) }
+      }
+      if (args.action === 'query') {
+        if (!args.query || args.query.trim() === '') {
+          return { action: 'query', ok: false, error: 'query is required for action="query"' }
+        }
+        return {
+          action: 'query',
+          ...(await runtime.projectKnowledge.query({
+            scope: args.scope,
+            query: args.query,
+            kind: args.kind,
+            relation: args.relation,
+            reverse: args.reverse,
+            depth: args.depth,
+            limit: args.limit,
+            exact: args.exact,
+          })),
+        }
+      }
+      if (args.action === 'links') {
+        if (!args.path || args.path.trim() === '') {
+          return { action: 'links', ok: false, error: 'path is required for action="links"' }
+        }
+        return { action: 'links', ...(await runtime.projectKnowledge.documentLinks({ scope: args.scope, path: args.path })) }
+      }
+      return { action: 'audit_outcomes', outcomes: await runtime.projectKnowledge.auditOutcomes() }
+    },
+    render: (value) => {
+      const rec = value as Record<string, unknown>
+      const action = String(rec.action ?? 'unknown')
+      if (action === 'query') {
+        if (rec.stale === true) return 'Project knowledge index is STALE (knowledge.database_stale); run compile before trusting query results.'
+        if (rec.missing === true) return 'Project knowledge database is missing; run compile first.'
+        type HitPreview = { disambiguated_label: string; kind: string; callable?: { target: string; signature: string } | null }
+        const hits = Array.isArray(rec.hits) ? rec.hits as HitPreview[] : []
+        if (hits.length === 0) return 'No project knowledge hits.'
+        return hits.map(h => `- [${h.kind}] ${h.disambiguated_label}`
+          + (h.callable ? ` → callable ${h.callable.target} ${h.callable.signature}` : '')).join('\n')
+      }
+      if (action === 'check') {
+        const diags = Array.isArray(rec.diagnostics) ? rec.diagnostics.length : 0
+        return `Project knowledge check (${String(rec.scope ?? '.')}): database=${String(rec.database ?? 'unknown')}, diagnostics=${String(diags)}`
+      }
+      if (action === 'compile') {
+        return `Project knowledge compile (${String(rec.scope ?? '.')}): ok=${String(rec.ok)}, snapshot=${String(rec.snapshot_digest ?? 'none')}`
+      }
+      if (action === 'links') {
+        const out = Array.isArray(rec.outgoing) ? rec.outgoing.length : 0
+        const back = Array.isArray(rec.backlinks) ? rec.backlinks.length : 0
+        const cands = Array.isArray(rec.callable_candidates) ? rec.callable_candidates.length : 0
+        return `Document links: ${String(out)} outgoing, ${String(back)} backlink(s), ${String(cands)} verified callable candidate(s).`
+      }
+      return textOf(rec, 600)
+    },
+  })
+
+  return [
+    find, read, check, program, callTool, ecosystem, knowledgeSearch, knowledgeWorkbench,
+    devInspect, devScaffold, devVerify,
+  ]
+}
+
+/** Build opt-in dynamically projected `.mq.md` function tools for the current workspace. */
+export async function createProjectedFunctionTools(ctx: Context, runtime: MdhRuntime): Promise<MdhToolDefinition[]> {
+  const projection = await runtime.functionTools.project()
+  const baseTools = createTools(ctx, runtime)
+  const callTool = baseTools.find(t => t.name === 'marqdo_call')
+  if (!callTool || projection.tools.length === 0) return []
+  return projection.tools.map(projected => define({
+    name: projected.toolName,
+    description: projected.description,
+    parameters: projected.paramSchema,
+    outputSchema: {
+      properties: { status: { type: 'string' } },
+      required: ['status'],
+    },
+    execute: async (raw, exec) => {
+      const params = (typeof raw === 'object' && raw !== null && !Array.isArray(raw))
+        ? raw as Record<string, unknown>
+        : {}
+      // Re-check live digest before calling so modified `.mq.md` files never execute under stale projection.
+      const fresh = await runtime.check(projected.relativePath, { sessionId: exec.agent?.id ?? null })
+      if (fresh.sourceDigest !== projected.sourceDigest) {
+        return {
+          status: 'stale_signature',
+          executed: false,
+          target: projected.target,
+          error: `Projected function tool "${projected.toolName}" is bound to digest ${projected.sourceDigest}, but ${projected.relativePath} is now ${fresh.sourceDigest}; refresh tool projection before executing.`,
+        }
+      }
+      return await callTool.execute({
+        target: `workspace:${projected.relativePath}#${projected.qualifiedName}@${projected.sourceDigest}`,
+        params,
+      }, exec)
+    },
+    render: value => callTool.output.render({}, value)[0]?.text ?? '',
+  }))
 }
 
 /** Names of the tools this package registers. */
 export const TOOL_NAMES = [
-  'marqdo_find', 'marqdo_read', 'marqdo_check', 'marqdo_program', 'marqdo_ecosystem', 'knowledge_search',
+  'marqdo_find', 'marqdo_read', 'marqdo_check', 'marqdo_program', 'marqdo_call', 'marqdo_ecosystem',
+  'knowledge_search', 'marqdo_knowledge_workbench',
+  'marqdo_dev_inspect', 'marqdo_dev_scaffold', 'marqdo_dev_verify',
 ] as const
