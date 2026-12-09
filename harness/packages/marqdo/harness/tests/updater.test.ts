@@ -76,7 +76,7 @@ async function buildRelease(input: {
         target: input.target,
       },
     }),
-    compatibility: { cli: '>=3.0.0 <4.0.0', bundle: '>=0.1.0', protocols: { analysis: 3, observation: 1 }, node: '>=24.0.0' },
+    compatibility: { cli: '>=3.0.0 <4.0.0', bundle: '>=0.1.0', protocols: { analysis: 'marqdo.analysis', observation: 'marqdo.observation' }, node: '>=24.0.0' },
     known_limits: ['test archive only'],
     published_at: '2026-11-28T00:00:00Z',
   }

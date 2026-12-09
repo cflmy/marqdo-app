@@ -45,7 +45,7 @@ export interface AppReleaseCompatibility {
   /** Supported adjacent Bundle range. */
   readonly bundle: string
   /** Protocol revisions implemented by the application. */
-  readonly protocols: { readonly analysis: 3; readonly observation: 1 }
+  readonly protocols: { readonly analysis: 'marqdo.analysis'; readonly observation: 'marqdo.observation' }
   /** Supported Node range for the bundled runtime. */
   readonly node: string
 }
@@ -363,8 +363,8 @@ export function parseAppReleaseManifest(raw: unknown): AppReleaseManifest {
   }
   const compatibility = asRecord(record.compatibility, 'compatibility')
   const protocols = asRecord(compatibility.protocols, 'compatibility.protocols')
-  if (protocols.analysis !== 3 || protocols.observation !== 1) {
-    throw new ReleaseManifestError('protocol_mismatch', 'manifest does not implement Analysis 3 / Observation 1')
+  if (protocols.analysis !== 'marqdo.analysis' || protocols.observation !== 'marqdo.observation') {
+    throw new ReleaseManifestError('protocol_mismatch', 'manifest does not implement the current marqdo.analysis / marqdo.observation contracts')
   }
   const rawLimits = record.known_limits
   let knownLimits: string[] = []
@@ -413,7 +413,7 @@ export function parseAppReleaseManifest(raw: unknown): AppReleaseManifest {
     compatibility: {
       cli: stringField(compatibility, 'cli', 'compatibility'),
       bundle: stringField(compatibility, 'bundle', 'compatibility'),
-      protocols: { analysis: 3, observation: 1 },
+      protocols: { analysis: 'marqdo.analysis', observation: 'marqdo.observation' },
       node: stringField(compatibility, 'node', 'compatibility'),
     },
     known_limits: [...knownLimits],

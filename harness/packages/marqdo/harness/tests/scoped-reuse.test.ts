@@ -120,7 +120,7 @@ async function seedRealCliEnv(environmentsDir: string, id: string, version: stri
     platform: 'x86_64-unknown-linux-gnu',
     source_sha: 'a'.repeat(40),
     asset: { name: `marqdo-${version}.tar.gz`, size: 100, sha256: 'b'.repeat(64) },
-    protocols: { analysis: 3, observation: 1 },
+    protocols: { analysis: 'marqdo.analysis', observation: 'marqdo.observation' },
     bundle: { version, tree_digest: `sha256:${'c'.repeat(64)}`, aliases_digest: null },
     cli_path: 'marqdo',
     worker_path: null,

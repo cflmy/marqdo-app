@@ -34,10 +34,10 @@ if [ -z "$cli_sha" ] && [ -n "${MARQDO_BIN:-}" ]; then
     cli_sha="$(cat "$(dirname "$MARQDO_BIN")/SOURCE_SHA" 2>/dev/null || true)"
 fi
 if [ -z "$cli" ]; then
-    version="3.1.0-beta.1"
+    version="3.1.1-beta.2"
     archive="$work/marqdo-$version.tar.gz"
     url="https://github.com/cflmy/marqdo-cli/releases/download/v$version/marqdo-$version-x86_64-unknown-linux-gnu.tar.gz"
-    expected="c517f52d8195b9ef407bceba548ec20075f4e57efcc9c4216ecb947c31257e15"
+    expected="8d1f903441c19857b295e9ee0b6e20df777d8d549ef2183e2af6054bcccb4567"
     echo "mqdh ci: downloading pinned public CLI $version"
     curl -fsSL --retry 3 --max-time 300 -o "$archive" "$url"
     actual="$(sha256sum "$archive" | awk '{print $1}')"
@@ -50,8 +50,8 @@ if [ -z "$cli" ]; then
     cli_dir="$(dirname "$cli")"
     if [ ! -d "$cli_dir/stdlib" ]; then
         std_archive="$work/marqdo-stdlib-$version.tar.gz"
-        std_url="https://github.com/cflmy/marqdo-std/releases/download/stdlib-v$version/marqdo-stdlib-$version.tar.gz"
-        std_expected="75a6996b58fdcaa34bc07685c10b75830ec0156fa723144703c51c84820990e2"
+        std_url="https://github.com/cflmy/marqdo-std/releases/download/stdlib-v3.1.1-beta.1/marqdo-stdlib-3.1.1-beta.1.tar.gz"
+        std_expected="e0d9de4135aea5a4777381d39409bd512cdc46ab1e8119fb3f9de0be1fb71206"
         echo "mqdh ci: downloading pinned public Std Bundle $version"
         curl -fsSL --retry 3 --max-time 300 -o "$std_archive" "$std_url"
         std_actual="$(sha256sum "$std_archive" | awk '{print $1}')"

@@ -79,7 +79,7 @@ async function buildPublicRelease(options: {
     platform: { target: options.target, os: 'linux', arch: 'x64', min_glibc: '2.0', minimum_os: null },
     channel: channelForVersion(options.version),
     asset: { name: assetName, size: archive.byteLength, sha256: archiveSha256, target: options.target },
-    compatibility: { cli: '>=3.0.0-rc.6 <4.0.0', bundle: '>=0.1.0', protocols: { analysis: 3, observation: 1 }, node: '>=20.0.0' },
+    compatibility: { cli: '>=3.0.0-rc.6 <4.0.0', bundle: '>=0.1.0', protocols: { analysis: 'marqdo.analysis', observation: 'marqdo.observation' }, node: '>=20.0.0' },
     known_limits: [],
     published_at: new Date().toISOString(),
   }

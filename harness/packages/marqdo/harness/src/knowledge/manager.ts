@@ -478,7 +478,12 @@ export class KnowledgeManager {
     const requires = manifest.requires
     if (typeof requires !== 'object' || requires === null || Array.isArray(requires)) return undefined
     const requirement = requires as Record<string, unknown>
-    if (requirement.api_revision !== 1 || requirement.analysis !== 3) return undefined
+    const protocols = requirement.protocols
+    if (typeof protocols !== 'object' || protocols === null || Array.isArray(protocols)) return undefined
+    const analysis = (protocols as Record<string, unknown>)['marqdo.analysis']
+    if (typeof analysis !== 'object' || analysis === null || Array.isArray(analysis)) return undefined
+    const features = (analysis as Record<string, unknown>).features
+    if (!Array.isArray(features) || !features.includes('marqdo.analysis.document_ast')) return undefined
     return { cli, toolHome }
   }
 

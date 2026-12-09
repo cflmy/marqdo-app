@@ -573,7 +573,12 @@ export class ProjectKnowledgeWorkbench {
     const manifest = await readJson<Record<string, unknown>>(join(toolHome, 'knowledge', 'tool.json')).catch(() => undefined)
     if (!manifest || typeof manifest.requires !== 'object' || manifest.requires === null) return undefined
     const req = manifest.requires as Record<string, unknown>
-    if (req.api_revision !== 1 || req.analysis !== 3) return undefined
+    const protocols = req.protocols
+    if (typeof protocols !== 'object' || protocols === null || Array.isArray(protocols)) return undefined
+    const analysis = (protocols as Record<string, unknown>)['marqdo.analysis']
+    if (typeof analysis !== 'object' || analysis === null || Array.isArray(analysis)) return undefined
+    const features = (analysis as Record<string, unknown>).features
+    if (!Array.isArray(features) || !features.includes('marqdo.analysis.document_ast')) return undefined
     return {
       mode: 'cli-tool',
       bin: cli.bin,

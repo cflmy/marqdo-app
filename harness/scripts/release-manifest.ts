@@ -172,7 +172,7 @@ const payload: Omit<AppReleaseManifest, 'signature'> = {
   compatibility: {
     cli: '>=3.0.0-rc.6 <4.0.0',
     bundle: '>=0.1.0',
-    protocols: { analysis: 3, observation: 1 },
+    protocols: { analysis: 'marqdo.analysis', observation: 'marqdo.observation' },
     node: '>=24.22.3',
   },
   known_limits: parsed.get('known-limit') ?? [],

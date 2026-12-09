@@ -43,7 +43,7 @@ test('execution requires a released CLI', { skip: bin ? false : 'MARQDO_BIN is n
   try {
     const runtime = await MdhRuntime.create({ home, workspace })
     const checked = await runtime.check('factorial.mq.md')
-    assert.equal(checked.analysis.schemaVersion, 3)
+    assert.equal(checked.analysis.schema, 'marqdo.analysis')
     assert.match(checked.analysis.digest, /^sha256:[0-9a-f]{64}$/)
     const factorial = checked.analysis.functions.find(fn => fn.localName === '阶乘')
     assert.ok(factorial)

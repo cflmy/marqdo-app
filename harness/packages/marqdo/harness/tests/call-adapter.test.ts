@@ -326,7 +326,6 @@ test('parseCallTarget and prepareFunctionCall reject ambiguous unqualified names
     run: { exitCode: 0, signal: null, stdout: '', stderr: '', timedOut: false, aborted: false, truncated: false, durationMs: 0 },
     analysis: {
       schema: 'marqdo.analysis',
-      schemaVersion: 3,
       digest: 'sha256:def',
       modules: [],
       diagnostics: [],

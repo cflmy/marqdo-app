@@ -26,7 +26,7 @@ function manifest(overrides: Record<string, unknown> = {}): Record<string, unkno
     mode: 'embedded',
     theme: 'dark',
     executed: false,
-    requires: { api_revision: 1, analysis: 3, observation: 1, markdown_profile: 'marqdo.md.v1' },
+    requires: { markdown_profile: 'marqdo.md.v1', marqdo: '>=3.1.1-beta.2,<4.0.0', protocols: ['marqdo.cli-tool', 'marqdo.analysis', 'marqdo.observation'] },
     producers: {
       view: { name: 'marqdo-view', version: '0.3.0', binary_sha256: hex('a') },
       cli: { version: '3.0.0-rc.6', binary_sha256: hex('b') },
@@ -174,7 +174,7 @@ const manifest = {
   mode: 'embedded',
   theme,
   executed: false,
-  requires: { api_revision: 1, analysis: 3, observation: 1, markdown_profile: 'marqdo.md.v1' },
+  requires: { markdown_profile: 'marqdo.md.v1', marqdo: '>=3.1.1-beta.2,<4.0.0', protocols: ['marqdo.cli-tool', 'marqdo.analysis', 'marqdo.observation'] },
   producers: {
     view: { name: 'marqdo-view', version: '0.3.1', binary_sha256: ${JSON.stringify(viewSha)} },
     cli: { version: '3.0.0-rc.7', binary_sha256: cliSha },

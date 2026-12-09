@@ -55,7 +55,9 @@ function eventOf(raw: unknown, label: string): ObservationEvent {
   if (typeof raw !== 'object' || raw === null) throw new Error(`${label} is not an object`)
   const row = raw as RawEvent
   if (row.schema !== 'marqdo.observation') throw new Error(`${label} has schema ${String(row.schema)}`)
-  if (row.schema_version !== 1) throw new Error(`${label} has schema_version ${String(row.schema_version)}`)
+  if (row.schema_version !== undefined) {
+    throw new Error(`${label} uses a versioned contract; regenerate it with the current marqdo CLI`)
+  }
   if (typeof row.run_id !== 'string' || row.run_id === '') throw new Error(`${label} has no run_id`)
   if (typeof row.seq !== 'number' || !Number.isInteger(row.seq)) throw new Error(`${label} has no integer seq`)
   if (typeof row.kind !== 'string' || row.kind === '') throw new Error(`${label} has no kind`)
@@ -101,8 +103,11 @@ function parseSnapshot(text: string): Snapshot {
   }
   if (typeof parsed !== 'object' || parsed === null) throw new Error('observation file is not an object')
   const record = parsed as Record<string, unknown>
-  if (record.schema !== 'marqdo.observation' || record.schema_version !== 1) {
+  if (record.schema !== 'marqdo.observation') {
     throw new Error('observation file has an unsupported envelope')
+  }
+  if (record.schema_version !== undefined) {
+    throw new Error('observation file uses a versioned contract; regenerate it with the current marqdo CLI')
   }
   if (!Array.isArray(record.events)) throw new Error('observation file has no events array')
   const events = record.events.map((event, index) => eventOf(event, `snapshot event ${index}`))

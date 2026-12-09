@@ -24,7 +24,7 @@ const identity: DiagnosticIdentity = {
   platform: { target: 'x86_64-unknown-linux-gnu', os: 'linux', node: 'v24.22.3' },
   runtime: {
     installed: true, version: '3.0.0-rc.6', source_sha: 'b'.repeat(40),
-    bundle_digest: 'sha256:' + 'c'.repeat(64), protocols: { analysis: 3, observation: 1 },
+    bundle_digest: 'sha256:' + 'c'.repeat(64), protocols: { analysis: 'marqdo.analysis', observation: 'marqdo.observation' },
   },
   tools: [{ command: 'knowledge', version: '0.1.0-beta.3' }],
   environment_id: 'cli-3.0.0-rc.6-8dc0b006302e',

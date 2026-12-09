@@ -1,5 +1,5 @@
 /**
- * Typed view over Marqdo Analysis revision 3.
+ * Typed view over the current `marqdo.analysis` contract.
  *
  * Only fields the Harness actually consumes are modelled; unknown fields stay
  * available as `raw`. Function identity, signature, effects and spans are the
@@ -49,7 +49,6 @@ export interface AnalysisDiagnostic {
 /** Parsed Analysis projection. */
 export interface AnalysisView {
   readonly schema: string
-  readonly schemaVersion: number
   readonly digest: string
   readonly modules: readonly AnalysisModule[]
   readonly diagnostics: readonly AnalysisDiagnostic[]
@@ -70,7 +69,9 @@ export function parseAnalysis(raw: unknown, digest: string): AnalysisView {
   if (typeof raw !== 'object' || raw === null) throw new Error('Analysis is not an object')
   const document = raw as Record<string, unknown>
   if (document.schema !== 'marqdo.analysis') throw new Error(`unexpected Analysis schema: ${String(document.schema)}`)
-  if (document.schema_version !== 3) throw new Error(`unsupported Analysis revision: ${String(document.schema_version)}`)
+  if (document.schema_version !== undefined) {
+    throw new Error('Analysis uses a versioned contract; regenerate it with the current marqdo CLI')
+  }
   const modulesRaw = Array.isArray(document.modules) ? document.modules : []
   const modules: AnalysisModule[] = []
   const functions: AnalysisFunction[] = []
@@ -133,7 +134,7 @@ export function parseAnalysis(raw: unknown, digest: string): AnalysisView {
       span: spanOf(record.span),
     }
   })
-  return { schema: 'marqdo.analysis', schemaVersion: 3, digest, modules, diagnostics, functions, raw }
+  return { schema: 'marqdo.analysis', digest, modules, diagnostics, functions, raw }
 }
 
 /** Read a span from an unknown record. */

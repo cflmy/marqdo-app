@@ -205,8 +205,8 @@ async function verifyRelease(root: string, candidate: ReleaseCandidate, platform
       ...(bundleManifest.aliases_digest === undefined ? {} : { aliases_digest: bundleManifest.aliases_digest }),
     }
   }
-  if (info.protocols && (info.protocols.analysis !== 3 || info.protocols.observation !== 1)) {
-    throw new EcosystemError('release does not implement Analysis 3 / Observation 1')
+  if (info.protocols && (info.protocols.analysis !== 'marqdo.analysis' || info.protocols.observation !== 'marqdo.observation')) {
+    throw new EcosystemError('release does not implement the current marqdo.analysis / marqdo.observation contract; use a current CLI release')
   }
   return info
 }

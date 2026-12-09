@@ -261,11 +261,15 @@ export function validateViewManifest(manifest: ViewManifest, expected: ViewManif
   if (manifest.mode !== 'embedded') throw new ReaderError(READER_ERROR.manifestInvalid, `View export mode is ${manifest.mode}, expected embedded`)
   if (manifest.executed) throw new ReaderError(READER_ERROR.manifestInvalid, 'View embed manifest claims execution')
   if (manifest.theme !== expected.theme) throw new ReaderError(READER_ERROR.manifestInvalid, 'View theme does not match the request')
-  if (manifest.requires.api_revision !== 1 || manifest.requires.analysis !== 3 || manifest.requires.observation !== 1) {
-    throw new ReaderError(READER_ERROR.manifestInvalid, 'View export requires an unsupported protocol revision')
-  }
   if (manifest.requires.markdown_profile !== 'marqdo.md.v1') {
     throw new ReaderError(READER_ERROR.manifestInvalid, 'View export markdown profile is not marqdo.md.v1')
+  }
+  const protocols = manifest.requires.protocols
+  if (!Array.isArray(protocols)
+    || !protocols.includes('marqdo.analysis')
+    || !protocols.includes('marqdo.observation')
+    || !protocols.includes('marqdo.cli-tool')) {
+    throw new ReaderError(READER_ERROR.manifestInvalid, 'View export does not declare the current marqdo.analysis / marqdo.observation / marqdo.cli-tool contracts')
   }
   const viewProducer = objectOf(manifest.producers.view, 'manifest.producers.view')
   if (digestOf(viewProducer, 'binary_sha256', 'manifest.producers.view') !== expected.viewBinarySha256) {

@@ -113,7 +113,7 @@ test('readTar enforces the per-file limit', () => {
 
 test('Observation requires one run id, contiguous seq and one terminal', () => {
   const line = (seq: number, kind: string, payload: unknown, run = 'r1') => JSON.stringify({
-    schema: 'marqdo.observation', schema_version: 1, run_id: run, seq, kind, payload,
+    schema: 'marqdo.observation', run_id: run, seq, kind, payload,
   })
   const digest = 'sha256:abc'
   const good = [

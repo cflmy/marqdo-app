@@ -182,7 +182,7 @@ async function setupActiveEnvironmentWithView(runtime: MdhRuntime, cliBin: strin
     platform: 'x86_64-unknown-linux-gnu',
     source_sha: null,
     asset: { name: 'marqdo', size: 1, sha256: cliDigest.slice('sha256:'.length) },
-    protocols: { analysis: 3, observation: 1 },
+    protocols: { analysis: 'marqdo.analysis', observation: 'marqdo.observation' },
     bundle: {
       version: '3.1.0-beta.1',
       tree_digest: 'sha256:0000000000000000000000000000000000000000000000000000000000000000',

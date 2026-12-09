@@ -35,7 +35,7 @@ function fixture(overrides: Partial<AppReleaseManifest> = {}): AppReleaseManifes
     platform: { target: TARGET, os: 'linux', arch: 'x64', min_glibc: '2.39', minimum_os: null },
     channel: 'stable',
     asset: { name: assetNameFor(VERSION, TARGET), size: 1234, sha256: 'c'.repeat(64), target: TARGET },
-    compatibility: { cli: '>=3.0.0-rc.6 <4.0.0', bundle: '>=0.1.0', protocols: { analysis: 3, observation: 1 }, node: '>=24.0.0' },
+    compatibility: { cli: '>=3.0.0-rc.6 <4.0.0', bundle: '>=0.1.0', protocols: { analysis: 'marqdo.analysis', observation: 'marqdo.observation' }, node: '>=24.0.0' },
     known_limits: [],
     published_at: '2026-11-28T00:00:00Z',
   }
@@ -49,7 +49,7 @@ const publicKey = keys.publicKey.export({ type: 'spki', format: 'pem' }).toStrin
 test('manifest parsing binds version, target and asset name', () => {
   const manifest = parseAppReleaseManifest(JSON.parse(JSON.stringify(fixture())))
   assert.equal(manifest.asset.name, `marqdo-harness-${VERSION}-${TARGET}.tar.gz`)
-  assert.equal(manifest.compatibility.protocols.analysis, 3)
+  assert.equal(manifest.compatibility.protocols.analysis, 'marqdo.analysis')
   assert.throws(
     () => parseAppReleaseManifest(JSON.parse(JSON.stringify(fixture({
       asset: { name: 'other.tar.gz', size: 1, sha256: 'c'.repeat(64), target: TARGET },
@@ -57,9 +57,12 @@ test('manifest parsing binds version, target and asset name', () => {
     ReleaseManifestError,
   )
   const invalidProtocols: AppReleaseManifest = JSON.parse(JSON.stringify(fixture()))
-  const protocols = invalidProtocols.compatibility.protocols as { analysis: number; observation: number }
-  protocols.analysis = 2
-  assert.throws(() => parseAppReleaseManifest(JSON.parse(JSON.stringify(invalidProtocols))), /does not implement Analysis 3/)
+  const protocols = invalidProtocols.compatibility.protocols as { analysis: string; observation: string }
+  protocols.analysis = 'marqdo.analysis.v2'
+  assert.throws(
+    () => parseAppReleaseManifest(JSON.parse(JSON.stringify(invalidProtocols))),
+    /does not implement the current marqdo.analysis/,
+  )
   assert.throws(() => readAppReleaseManifest('{'), /not valid JSON/)
 })
 
