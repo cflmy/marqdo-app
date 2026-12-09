@@ -2826,7 +2826,13 @@ function bind() {
     } catch {}
   });
   $('#update-install').addEventListener('click', async (event) => {
-    if (!confirm('下载、校验并切换到最新候选应用版本？运行时与用户数据不变。')) return;
+    let plan;
+    try {
+      plan = await api('/update/plan', { method: 'POST', body: '{}' });
+    } catch { return; }
+    const node = plan.target.node === null ? '' : ('\\nNode 运行时：' + plan.target.node.version);
+    const approval = '下载并安装 ' + plan.target.version + '？\\n计划：' + plan.plan_id.slice(0, 16) + node + '\\n需要重启：' + (plan.restart_required ? '是' : '否') + '；运行时与用户数据不变。';
+    if (!confirm(approval)) return;
     try {
       await runLongTask({
         label: '正在下载并安装应用更新',
@@ -2834,7 +2840,7 @@ function bind() {
         button: event.currentTarget,
         pendingText: '安装中…',
         work: async () => {
-          await api('/update/install', { method: 'POST', body: JSON.stringify({ confirm: true }) });
+          await api('/update/install', { method: 'POST', body: JSON.stringify({ confirm: true, plan: plan.plan_id }) });
           await loadUpdate();
         },
       });

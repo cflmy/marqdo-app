@@ -27,6 +27,7 @@ Marqdo Harness（MQDH）是 Marqdo 生态的官方单用户应用：安装并校
 | --- | --- | --- |
 | 产品边界/数据布局/执行安全 | [ARCHITECTURE.md](ARCHITECTURE.md) | `packages/marqdo/harness/src/core/` |
 | 生态目录、浏览与安装边界 | [ECOSYSTEM.md](ECOSYSTEM.md) | `src/ecosystem/`、`src/market/`、`src/tools/` |
+| 官方知识插件与提示词边界 | [WIKI.md](WIKI.md) | `packages/marqdo/bundle/`、`scripts/mqdh.mjs` |
 | 阅读桥（复用 View 合同） | [READER.md](READER.md) | `src/reader/` |
 | 默认网络出口/代理/离线/审计 | [NETWORK.md](NETWORK.md) | `src/network/` |
 | 首次启动、离线与失败处理 | [BOOTSTRAP.md](BOOTSTRAP.md) | `src/bootstrap/` |

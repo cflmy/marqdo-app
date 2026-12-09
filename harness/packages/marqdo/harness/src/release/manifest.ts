@@ -50,6 +50,24 @@ export interface AppReleaseCompatibility {
   readonly node: string
 }
 
+/**
+ * The independently published Node runtime layer for one platform.
+ *
+ * The application archive and the Node layer are different artifacts with
+ * different lifecycles: an application update reuses a cached Node layer when
+ * its identity is unchanged, and a Node security update publishes a new layer
+ * without rebuilding the desktop host. The Node layer name carries its version,
+ * target and digest so a changed rebuild cannot reuse an immutable asset.
+ */
+export interface AppReleaseNodeArtifact {
+  readonly role: 'node'
+  readonly version: string
+  readonly name: string
+  readonly size: number
+  readonly sha256: string
+  readonly target: string
+}
+
 /** Detached signature over the canonical manifest without this member. */
 export interface AppReleaseSignature {
   readonly algorithm: 'ed25519'
@@ -78,7 +96,10 @@ export interface AppReleaseManifest {
     readonly minimum_os: string | null
   }
   readonly channel: ReleaseChannel
+  /** The application artifact. The host installer is a separate release asset. */
   readonly asset: AppReleaseAsset
+  /** The Node runtime layer this application was verified against, when published. */
+  readonly node_artifact?: AppReleaseNodeArtifact
   readonly compatibility: AppReleaseCompatibility
   readonly known_limits: readonly string[]
   readonly published_at: string
@@ -151,9 +172,22 @@ function sourceShaField(record: Record<string, unknown>, key: string, label: str
   return value
 }
 
-/** Asset name for one version/target. */
+/** Portable combined-archive name for one version/target. */
 export function assetNameFor(version: string, target: string): string {
   return `marqdo-harness-${version}-${target}.tar.gz`
+}
+
+/**
+ * Immutable application-layer name for one version, target and digest.
+ *
+ * The application layer excludes the Node runtime so an application update
+ * reuses a cached Node layer. The digest is part of the name so a changed
+ * rebuild cannot overwrite or silently reuse an already published asset.
+ */
+export function applicationAssetNameFor(version: string, target: string, sha256: string, extension = 'tar.gz'): string {
+  if (!/^[0-9a-f]{64}$/.test(sha256)) throw new ReleaseManifestError('invalid_manifest', `invalid application asset digest: ${sha256}`)
+  if (!/^tar\.(?:gz|xz|zst)$/.test(extension)) throw new ReleaseManifestError('invalid_manifest', `unsupported application archive extension: ${extension}`)
+  return `mqdh-app-${version}-${target}-${sha256}.${extension}`
 }
 
 /** Asset name for the formal Windows portable ZIP distribution. */
@@ -286,8 +320,38 @@ export function parseAppReleaseManifest(raw: unknown): AppReleaseManifest {
   const asset = asRecord(record.asset, 'asset')
   const assetTarget = stringField(asset, 'target', 'asset')
   const assetName = stringField(asset, 'name', 'asset')
-  if (assetName !== assetNameFor(version, assetTarget)) {
-    throw new ReleaseManifestError('invalid_manifest', `asset name ${assetName} does not match version/target`)
+  const assetSha = sha256Field(asset, 'sha256', 'asset')
+  const nameExtension = /\.(tar\.(?:gz|xz|zst))$/.exec(assetName)?.[1] ?? 'tar.gz'
+  if (assetName !== applicationAssetNameFor(version, assetTarget, assetSha, nameExtension)
+    && assetName !== assetNameFor(version, assetTarget)) {
+    throw new ReleaseManifestError('invalid_manifest', `asset name ${assetName} does not match version/target/digest`)
+  }
+  let nodeArtifact: AppReleaseNodeArtifact | undefined
+  if (record.node_artifact !== undefined) {
+    const node = asRecord(record.node_artifact, 'node_artifact')
+    if (node.role !== 'node') throw new ReleaseManifestError('invalid_manifest', 'node_artifact.role must be node')
+    const nodeVersion = stringField(node, 'version', 'node_artifact')
+    const nodeTarget = stringField(node, 'target', 'node_artifact')
+    if (!/^[0-9]+(?:\.[0-9]+){1,2}(?:-[0-9A-Za-z.-]+)?$/.test(nodeVersion)) {
+      throw new ReleaseManifestError('invalid_manifest', `invalid node_artifact.version: ${nodeVersion}`)
+    }
+    if (nodeTarget !== assetTarget) {
+      throw new ReleaseManifestError('invalid_manifest', 'node_artifact.target and asset.target disagree')
+    }
+    const nodeName = stringField(node, 'name', 'node_artifact')
+    const nodeSha = sha256Field(node, 'sha256', 'node_artifact')
+    const expectedNodeName = `mqdh-node-${nodeVersion}-${nodeTarget}-${nodeSha}`
+    if (!(nodeName === `${expectedNodeName}.tar.gz` || nodeName === `${expectedNodeName}.tar.xz` || nodeName === `${expectedNodeName}.tar.zst`)) {
+      throw new ReleaseManifestError('invalid_manifest', `node_artifact.name ${nodeName} does not match version/target/digest`)
+    }
+    nodeArtifact = {
+      role: 'node',
+      version: nodeVersion,
+      name: nodeName,
+      size: numberField(node, 'size', 'node_artifact'),
+      sha256: nodeSha,
+      target: nodeTarget,
+    }
   }
   const platform = asRecord(record.platform, 'platform')
   if (stringField(platform, 'target', 'platform') !== assetTarget) {
@@ -342,9 +406,10 @@ export function parseAppReleaseManifest(raw: unknown): AppReleaseManifest {
     asset: {
       name: assetName,
       size: numberField(asset, 'size', 'asset'),
-      sha256: sha256Field(asset, 'sha256', 'asset'),
+      sha256: assetSha,
       target: assetTarget,
     },
+    ...(nodeArtifact === undefined ? {} : { node_artifact: nodeArtifact }),
     compatibility: {
       cli: stringField(compatibility, 'cli', 'compatibility'),
       bundle: stringField(compatibility, 'bundle', 'compatibility'),

@@ -75,7 +75,7 @@ sha256 `68cbb8f878af47a44a8e0ff7625b647ff4b8ac5817cda02e0a31fdc658fdcd7d`，
 | S01 loopback 与同源 | PASS | 默认 loopback；`/mqdh` API 拒绝 cross-site/错误 Host/不匹配 Origin；跨站请求返回 403。 |
 | S02 密钥与遥测 | PARTIAL | 子进程使用 allowlist 环境；bundle 关闭 telemetry/session upload/DeepSeek log；未做网络抓包核对。 |
 | S03 文件/进程/网络边界 | PARTIAL | 路径/符号链接/argv/进程组/超时/输出上限有测试；OS 级隔离依赖 DSH 沙箱，未声称强隔离。 |
-| S04 插件/profile 旁路 | PASS | `plugin-manager` 服务关闭；插件 market/manager 工具不可用；不是仅隐藏 UI。 |
+| S04 插件/profile 旁路 | PASS | `plugin-manager` 保留但 `allowPackageInstall: false`；模型 `tool-plugin-manager` 关闭；用户只能开关/配置已随附 bundle，不能安装或移除任意包。 |
 | S05 工作区隔离 | PARTIAL | 工作区显式且路径受控；未实现每任务独立目录与跨工作区审计。 |
 | S06 浏览器真实交互 | PARTIAL | 市场、View 阅读与五组生态目录已用 Playwright 真实浏览器覆盖刷新/详情/安装/启用/撤销/阅读/知识命中/键盘/窄窗口/暗色；知识导入与执行审批的完整浏览器流程仍未运行。 |
 | S07 诊断脱敏 | PASS（本地/替身） | 捕获→脱敏→本地报告→显式提交全链路由 `tests/diagnostics.test.ts` 覆盖；真实公网 Gitea 权限与模板未验证，见 DIAG-03/05。 |
@@ -123,6 +123,8 @@ sha256 `68cbb8f878af47a44a8e0ff7625b647ff4b8ac5817cda02e0a31fdc658fdcd7d`，
 | DIST-03 macOS/Windows 构建与冷安装 | PARTIAL | 3.1.0-beta.1 原生 `.dmg`（2,644,190 B，sha256 `4897a827…`）与 NSIS `.exe`（1,255,302 B，sha256 `f807642d…`，Windows run `47371796169`）已发布并匿名回读；`build-macos.sh` / `build-windows.ps1` / `stage-tree-windows.ps1` 覆盖无重解析点装配、原生安装/启动/覆盖升级/卸载与 `MQDH_HOME` 保留校验；Apple 公证与 Windows Authenticode 签名因缺受保护凭据保持 `unsigned` / `UNVERIFIED`。 |
 | DIST-04 签名、SBOM、代理/镜像、离线安装 | PARTIAL | Ed25519 清单签名/验证与测试密钥通过；官方密钥、SBOM、离线应用更新未运行。 |
 | DIST-05 更新检查/安装/回退、通知与对账 | PARTIAL | `update check` 对真实 Release 可用；`install/rollback` 仍只用本地发布服务器完成真实切换与回退；自动下载/安装按政策关闭，通知/对账未实现。 |
+| DIST-06 应用层 + Node 层独立身份与宿主活动组合 | PARTIAL | `mqdh-release.json` 使用应用层 `asset` + `node_artifact`；`MQDH_INSTALL_ROOT/current.json` 记录 app+node 组合；Tauri 宿主启动先读活动组合，种子仅恢复。真实公开发行尚未生成新清单。 |
+| DIST-07 更新计划与授权绑定 | PASS（单元/本地替身） | `mqdh update plan` 生成稳定 `plan_id`；`install --plan` 在基线与目标变化时返回 `update.plan_changed`；Node 层复用与回退有真实归档测试。真实网络发布候选待发行验收。 |
 
 ## 生态目录、局部调用与阅读（CAT）
 

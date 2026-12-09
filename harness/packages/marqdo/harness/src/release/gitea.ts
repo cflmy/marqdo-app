@@ -16,7 +16,7 @@ import { NetworkError } from '../network/client.ts'
 import { DEFAULT_AUTHORITY } from '../network/policy.ts'
 import type { ReleaseChannel } from './manifest.ts'
 import {
-  MANIFEST_ASSET, SIGNATURE_ASSET, assetNameFor, channelForVersion, isNewerVersion,
+  MANIFEST_ASSET, SIGNATURE_ASSET, applicationAssetNameFor, assetNameFor, channelForVersion, isNewerVersion,
   parseAppReleaseManifest, readAppReleaseManifest, verifyAppReleaseSignature, versionFromTag,
 } from './manifest.ts'
 import type { AppReleaseManifest, AppReleaseSignature, SignatureStatus } from './manifest.ts'
@@ -141,6 +141,14 @@ export interface AppReleaseCandidate {
   readonly manifest: AppReleaseManifest
   readonly signature: SignatureStatus
   readonly asset: { readonly name: string; readonly url: string; readonly size: number; readonly sha256: string }
+  /** The published Node runtime layer matching `manifest.node_artifact`, or null. */
+  readonly node_asset: {
+    readonly name: string
+    readonly url: string
+    readonly size: number
+    readonly sha256: string
+    readonly version: string
+  } | null
   readonly manifest_url: string
   readonly browser_url: string
   /** Release notes from the release body, or null when absent. */
@@ -362,6 +370,30 @@ async function inspectPublicSnapshotRelease(
   if (archive.size !== manifest.asset.size) {
     throw new GiteaError('size_mismatch', `asset size ${archive.size} does not match manifest ${manifest.asset.size}`)
   }
+  let nodeAsset: AppReleaseCandidate['node_asset'] = null
+  if (manifest.node_artifact !== undefined) {
+    const declared = manifest.node_artifact
+    const node = release.assets.find(asset => asset.name === declared.name)
+    if (node === undefined) {
+      throw new GiteaError('no_candidate', `public release ${release.tag} has no Node layer ${declared.name}`)
+    }
+    if (node.kind !== 'runtime-dependency') {
+      throw new GiteaError('no_candidate', `public release ${release.tag} lists ${declared.name} as ${node.kind}, not a runtime dependency`)
+    }
+    if (!isTrustedPublicDownloadUrl(node.download_url, origin)) {
+      throw new GiteaError('untrusted_url', `Node layer is outside trusted public hosts: ${node.download_url}`)
+    }
+    if (node.sha256.toLowerCase() !== declared.sha256 || node.size !== declared.size) {
+      throw new GiteaError('digest_mismatch', `public snapshot Node layer does not match manifest for ${declared.name}`)
+    }
+    nodeAsset = {
+      name: declared.name,
+      url: node.download_url,
+      size: declared.size,
+      sha256: declared.sha256,
+      version: declared.version,
+    }
+  }
   return {
     repository: 'cflmy/marqdo-app',
     tag: release.tag,
@@ -375,6 +407,7 @@ async function inspectPublicSnapshotRelease(
       size: manifest.asset.size,
       sha256: expectedSha,
     },
+    node_asset: nodeAsset,
     manifest_url: manifestAsset.download_url,
     browser_url: release.release_url,
     notes: null,
@@ -414,8 +447,35 @@ async function inspectRelease(
   if (archive.size !== null && archive.size !== manifest.asset.size) {
     throw new GiteaError('size_mismatch', `asset size ${archive.size} does not match manifest ${manifest.asset.size}`)
   }
-  if (manifest.asset.name !== assetNameFor(version, manifest.platform.target)) {
-    throw new GiteaError('asset_name_mismatch', 'manifest asset name does not match its version/target')
+  if (manifest.asset.name !== assetNameFor(version, manifest.platform.target)
+    && manifest.asset.name !== applicationAssetNameFor(
+      version,
+      manifest.platform.target,
+      manifest.asset.sha256,
+      /\.(tar\.(?:gz|xz|zst))$/.exec(manifest.asset.name)?.[1] ?? 'tar.gz',
+    )) {
+    throw new GiteaError('asset_name_mismatch', 'manifest asset name does not match its version/target/digest')
+  }
+  let nodeAsset: AppReleaseCandidate['node_asset'] = null
+  if (manifest.node_artifact !== undefined) {
+    const declared = manifest.node_artifact
+    const node = release.assets.find(asset => asset.name === declared.name)
+    if (node === undefined) {
+      throw new GiteaError('no_candidate', `release ${release.tag_name} has no Node layer ${declared.name}`)
+    }
+    if (!node.browser_download_url.startsWith(`${authority}/`)) {
+      throw new GiteaError('untrusted_url', `Node layer is outside the trusted authority: ${node.browser_download_url}`)
+    }
+    if (node.size !== null && node.size !== declared.size) {
+      throw new GiteaError('size_mismatch', `Node layer size ${node.size} does not match manifest ${declared.size}`)
+    }
+    nodeAsset = {
+      name: declared.name,
+      url: node.browser_download_url,
+      size: declared.size,
+      sha256: declared.sha256,
+      version: declared.version,
+    }
   }
   return {
     repository,
@@ -430,6 +490,7 @@ async function inspectRelease(
       size: manifest.asset.size,
       sha256: manifest.asset.sha256,
     },
+    node_asset: nodeAsset,
     manifest_url: manifestAsset.browser_download_url,
     browser_url: `${authority}/${repository}/releases/tag/${release.tag_name}`,
     notes: release.body,

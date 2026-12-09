@@ -65,3 +65,6 @@ native/system/test/bin/
 /.build/
 
 /src-tauri/runtime-dependency.json
+
+# Local audit/scratch downloads and generated evidence
+.scratch/

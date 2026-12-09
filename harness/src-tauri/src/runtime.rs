@@ -1412,14 +1412,16 @@ pub(super) fn ensure_runtime(
     overrides: LocalArchiveOverrides<'_>,
     dependency: Option<&RuntimeDependency>,
     home: &Path,
+    install_root: &Path,
     require_bootstrap: bool,
     on_status: &dyn Fn(StartupProgress),
 ) -> Result<(PathBuf, PathBuf), String> {
-    let root = home.join("runtime");
+    let versions_root = install_root.join("versions");
+    let node_root = install_root.join("node");
     let identity = dependency
         .map(|value| value.archive.sha256.as_str())
         .unwrap_or("legacy");
-    let tree = root.join(format!("mqdh-{identity}"));
+    let tree = versions_root.join(format!("mqdh-{identity}"));
 
     // Layered mode: Node runtime layer is cached independently from the MQDH app layer.
     if let Some(dep) = dependency {
@@ -1430,7 +1432,7 @@ pub(super) fn ensure_runtime(
                 dep.tag.as_deref(),
                 dep.target.as_deref(),
                 home,
-                &root,
+                &node_root,
                 on_status,
             )?;
             if tree.join(".complete").is_file() && installed_app_tree(&tree) {
@@ -1438,13 +1440,13 @@ pub(super) fn ensure_runtime(
                 on_status(StartupProgress::done("verify", "校验安装文件"));
                 on_status(StartupProgress::done("extract", "解压运行环境"));
             } else {
-                fs::create_dir_all(&root)
+                fs::create_dir_all(&versions_root)
                     .map_err(|error| format!("cannot create runtime directory: {error}"))?;
                 let unique = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap_or_default()
                     .as_nanos();
-                let temporary = root.join(format!("install-app-{}-{unique}", std::process::id()));
+                let temporary = versions_root.join(format!("install-app-{}-{unique}", std::process::id()));
                 fs::create_dir(&temporary)
                     .map_err(|error| format!("cannot create staging directory: {error}"))?;
                 let app_result = (|| {
@@ -1503,13 +1505,13 @@ pub(super) fn ensure_runtime(
             return Ok((tree, node));
         }
     }
-    fs::create_dir_all(&root)
+    fs::create_dir_all(&versions_root)
         .map_err(|error| format!("cannot create runtime directory: {error}"))?;
     let unique = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    let temporary = root.join(format!("install-{}-{unique}", std::process::id()));
+    let temporary = versions_root.join(format!("install-{}-{unique}", std::process::id()));
     fs::create_dir(&temporary)
         .map_err(|error| format!("cannot create staging directory: {error}"))?;
     let result = install_single_runtime(
@@ -1569,6 +1571,34 @@ fn install_single_runtime(
     ensure_executable_permissions(&node);
     activate_extracted_dir(&source, tree, temporary, |p| installed_runtime(p).is_some())?;
     installed_runtime(tree).ok_or_else(|| "activated MQDH runtime is incomplete".to_string())
+}
+
+/// Run the existing Marqdo bootstrap for one verified combination.
+///
+/// A GUI start degrades when the runtime is unavailable; the installer smoke
+/// requires it so a broken seed cannot be reported as ready.
+pub(super) fn prepare_marqdo(
+    node: &Path,
+    tree: &Path,
+    home: &Path,
+    require_bootstrap: bool,
+    on_status: &dyn Fn(StartupProgress),
+) -> Result<(), String> {
+    match bootstrap_marqdo(node, tree, home, on_status) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            log_line(home, &format!("runtime: {error}"));
+            if require_bootstrap {
+                return Err(error);
+            }
+            on_status(StartupProgress::degraded(
+                "bootstrap",
+                "Marqdo 运行时暂未就绪",
+                "已继续启动工作台，进入后可在「应用维护 → 首次启动」查看原因并重试。",
+            ));
+            Ok(())
+        }
+    }
 }
 
 fn bootstrap_marqdo(
@@ -1810,6 +1840,7 @@ mod tests {
             LocalArchiveOverrides { app: Some(&archive), node: None },
             Some(&dep),
             &home,
+            &home.join("install"),
             true,
             &|status| {
                 events.borrow_mut().push(status);
@@ -1832,8 +1863,9 @@ mod tests {
     fn ensure_runtime_reuses_completed_cache() {
         let dir = temp_dir("cache");
         let home = dir.join("home");
+        let install = home.join("install");
         let digest = "c".repeat(64);
-        let tree = home.join("runtime").join(format!("mqdh-{digest}"));
+        let tree = install.join("versions").join(format!("mqdh-{digest}"));
         fs::create_dir_all(tree.join("runtime")).unwrap();
         fs::create_dir_all(tree.join("scripts")).unwrap();
         let node = tree.join("runtime").join(node_binary_name());
@@ -1855,6 +1887,7 @@ mod tests {
             LocalArchiveOverrides::default(),
             Some(&dep),
             &home,
+            &home.join("install"),
             false,
             &|_| {},
         )
@@ -1982,6 +2015,7 @@ mod tests {
             LocalArchiveOverrides { app: Some(&app_v1), node: Some(&node_arc) },
             Some(&dep_v1),
             &home,
+            &home.join("install"),
             false,
             &|_| {},
         )
@@ -2006,6 +2040,7 @@ mod tests {
             LocalArchiveOverrides { app: Some(&app_v2), node: None },
             Some(&dep_v2),
             &home,
+            &home.join("install"),
             false,
             &|_| {},
         )
@@ -2020,7 +2055,7 @@ mod tests {
     fn ensure_runtime_reports_verified_extraction_counts_and_replaces_incomplete_cache() {
         let dir = temp_dir("recover");
         let home = dir.join("home");
-        let incomplete = home.join("runtime/mqdh-legacy");
+        let incomplete = home.join("install/versions/mqdh-legacy");
         fs::create_dir_all(&incomplete).unwrap();
         fs::write(incomplete.join(".complete"), b"ok\n").unwrap();
         fs::write(home.join("user-note.md"), b"keep-me").unwrap();
@@ -2031,6 +2066,7 @@ mod tests {
             LocalArchiveOverrides { app: Some(&archive), node: None },
             None,
             &home,
+            &home.join("install"),
             false,
             &|status| {
                 events.borrow_mut().push(status);
@@ -2040,7 +2076,7 @@ mod tests {
         assert_eq!(tree, incomplete);
         assert_eq!(fs::read(node).unwrap(), b"replacement");
         assert_eq!(fs::read(home.join("user-note.md")).unwrap(), b"keep-me");
-        assert_eq!(fs::read_dir(home.join("runtime")).unwrap().count(), 1);
+        assert_eq!(fs::read_dir(home.join("install/versions")).unwrap().count(), 1);
 
         let recorded = events.borrow();
         let measured_extract: Vec<&StartupProgress> = recorded
@@ -2085,6 +2121,7 @@ mod tests {
             LocalArchiveOverrides { app: Some(&archive), node: None },
             Some(&dep),
             &home,
+            &home.join("install"),
             false,
             &|status| {
                 events.borrow_mut().push(status);
@@ -2102,6 +2139,7 @@ mod tests {
             LocalArchiveOverrides { app: Some(&archive), node: None },
             Some(&dep),
             &home,
+            &home.join("install"),
             true,
             &|_| {},
         )

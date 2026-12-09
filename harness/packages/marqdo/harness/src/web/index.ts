@@ -785,13 +785,29 @@ async function handleApi(
     }))
     return
   }
+  if (path === '/update/plan' && method === 'POST') {
+    const body = await readJson(req)
+    let channel: 'stable' | 'beta' | undefined
+    if (body.channel !== undefined) {
+      if (body.channel !== 'stable' && body.channel !== 'beta') throw new HttpError(400, 'channel must be stable or beta')
+      channel = body.channel
+    }
+    const version = typeof body.version === 'string' && body.version.trim() !== '' ? body.version.trim() : undefined
+    json(res, 200, await runtime.updater.plan({
+      ...(channel === undefined ? {} : { channel }),
+      ...(version === undefined ? {} : { version }),
+    }))
+    return
+  }
   if (path === '/update/install' && method === 'POST') {
     const body = await readJson(req)
     if (body.confirm !== true) throw new HttpError(400, 'update installation requires explicit confirmation')
     const version = typeof body.version === 'string' && body.version.trim() !== '' ? body.version.trim() : undefined
+    const plan = typeof body.plan === 'string' && body.plan.trim() !== '' ? body.plan.trim() : undefined
     json(res, 200, await runtime.updater.install({
       confirm: true,
       ...(version === undefined ? {} : { version }),
+      ...(plan === undefined ? {} : { plan }),
     }))
     return
   }

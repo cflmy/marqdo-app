@@ -24,9 +24,10 @@ bash scripts/tauri/build-linux.sh
 
 | 文件 | 说明 |
 | --- | --- |
-| `marqdo-harness-<version>-x86_64-unknown-linux-gnu.tar.gz` | 便携树 + 内置 Node + `install.sh` + `mqdh` |
-| `…tar.gz.sha256` | 归档摘要 |
-| `mqdh-release.json` | 发行清单 |
+| `mqdh-app-<version>-x86_64-unknown-linux-gnu-<sha>.tar.gz` | 应用层（不含 Node；更新器与桌面宿主消费） |
+| `mqdh-node-<node>-x86_64-unknown-linux-gnu-<sha>.tar.gz` | 独立 Node 层（跨应用版本复用） |
+| `…tar.gz.sha256` | 各层摘要 |
+| `mqdh-release.json` | 发行清单（`asset` + `node_artifact`） |
 | `mqdh-release.json.sig` | 可选 Ed25519 签名 |
 | `release-evidence.json` | 构建身份、tag、签名状态、未验证项 |
 | `package-evidence.json` | 冷安装实测结果 |

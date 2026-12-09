@@ -15,7 +15,7 @@ import { execFileSync } from 'node:child_process'
 import { mkdir, readFile, stat, writeFile } from 'node:fs/promises'
 import { basename, join, resolve } from 'node:path'
 import {
-  APP_RELEASE_SCHEMA, APP_RELEASE_SCHEMA_VERSION, assetNameFor, portableZipNameFor, sidecarNameFor,
+  APP_RELEASE_SCHEMA, APP_RELEASE_SCHEMA_VERSION, applicationAssetNameFor, assetNameFor, portableZipNameFor, sidecarNameFor,
   signAppReleaseManifest, SIGNATURE_ASSET, MANIFEST_ASSET,
 } from '../packages/marqdo/harness/src/release/manifest.ts'
 import type { AppReleaseManifest } from '../packages/marqdo/harness/src/release/manifest.ts'
@@ -87,7 +87,15 @@ const target = flag(parsed, 'target') ?? targetOf(process.platform, machine)
 const platformFields = platformFieldsFor(target)
 const format = flag(parsed, 'format') ?? 'tar.gz'
 if (format !== 'tar.gz' && format !== 'portable-zip') throw new Error(`unsupported release format: ${format}`)
-const expectedName = format === 'portable-zip' ? portableZipNameFor(version) : assetNameFor(version, target)
+const role = flag(parsed, 'role') ?? 'application'
+const extension = flag(parsed, 'extension') ?? 'tar.gz'
+if (!/^tar\.(?:gz|xz|zst)$/.test(extension)) throw new Error(`unsupported archive extension: ${extension}`)
+if (role !== 'application' && role !== 'portable') throw new Error(`unsupported release role: ${role}`)
+const expectedName = format === 'portable-zip'
+  ? portableZipNameFor(version)
+  : role === 'application'
+    ? applicationAssetNameFor(version, target, sha256, extension)
+    : assetNameFor(version, target)
 if (basename(archivePath) !== expectedName) {
   throw new Error(`archive name must be ${expectedName}, got ${basename(archivePath)}`)
 }
@@ -98,6 +106,47 @@ const upstreamSha = flag(parsed, 'upstream-sha') ?? process.env.MQDH_DSH_UPSTREA
 if (!/^[0-9a-f]{40}$/.test(sourceSha)) throw new Error(`invalid source SHA: ${sourceSha}`)
 if (!/^[0-9a-f]{40}$/.test(upstreamSha)) throw new Error('cannot determine the DSH upstream SHA; set MQDH_DSH_UPSTREAM_SHA')
 const node = execFileSync(process.execPath, ['--version'], { encoding: 'utf8' }).trim()
+const hostVersion = (() => {
+  try {
+    const value = JSON.parse(execFileSync('sh', ['-c', 'cat src-tauri/host-version.json'], { encoding: 'utf8' })) as { version?: unknown }
+    return typeof value.version === 'string' && value.version.trim() !== '' ? value.version.trim() : null
+  } catch {
+    return null
+  }
+})()
+
+interface NodeDescriptor {
+  readonly schemaVersion?: unknown
+  readonly tag?: unknown
+  readonly target?: unknown
+  readonly node?: {
+    readonly version?: unknown
+    readonly name?: unknown
+    readonly sha256?: unknown
+    readonly bytes?: unknown
+  }
+}
+let nodeArtifact: AppReleaseManifest['node_artifact']
+const nodeDescriptorPath = flag(parsed, 'node-descriptor')
+if (nodeDescriptorPath !== undefined) {
+  const descriptor = JSON.parse(await readFile(resolve(nodeDescriptorPath), 'utf8')) as NodeDescriptor
+  const declaredTarget = typeof descriptor.target === 'string' ? descriptor.target : ''
+  if (declaredTarget !== target) throw new Error(`node descriptor targets ${declaredTarget}, expected ${target}`)
+  const record = descriptor.node
+  if (record === undefined) throw new Error('node descriptor has no node layer')
+  const versionValue = typeof record.version === 'string' ? record.version.replace(/^v/, '') : ''
+  const name = typeof record.name === 'string' ? record.name : ''
+  const sha = typeof record.sha256 === 'string' ? record.sha256.toLowerCase() : ''
+  const bytes = typeof record.bytes === 'number' ? record.bytes : 0
+  if (!/^[0-9]+(?:\.[0-9]+){1,2}(?:-[0-9A-Za-z.-]+)?$/.test(versionValue)) throw new Error(`invalid node descriptor version: ${versionValue}`)
+  if (!/^[0-9a-f]{64}$/.test(sha)) throw new Error('node descriptor has no SHA-256')
+  if (!Number.isSafeInteger(bytes) || bytes <= 0) throw new Error('node descriptor has no byte length')
+  const expected = `mqdh-node-${versionValue}-${target}-${sha}`
+  if (!(name === `${expected}.tar.gz` || name === `${expected}.tar.xz` || name === `${expected}.tar.zst`)) {
+    throw new Error(`node descriptor name ${name} does not match its version/target/digest`)
+  }
+  nodeArtifact = { role: 'node', version: versionValue, name, size: bytes, sha256: sha, target }
+}
 
 const payload: Omit<AppReleaseManifest, 'signature'> = {
   schema: APP_RELEASE_SCHEMA,
@@ -119,6 +168,7 @@ const payload: Omit<AppReleaseManifest, 'signature'> = {
   },
   channel: version.includes('-') ? 'beta' : 'stable',
   asset: { name: expectedName, size: info.size, sha256, target },
+  ...(nodeArtifact === undefined ? {} : { node_artifact: nodeArtifact }),
   compatibility: {
     cli: '>=3.0.0-rc.6 <4.0.0',
     bundle: '>=0.1.0',
@@ -174,10 +224,13 @@ const evidence = {
   version,
   target,
   archive: { name: basename(archivePath), size: info.size, sha256 },
+  ...(nodeArtifact === undefined ? {} : { node: { ...nodeArtifact } }),
+  ...(flag(parsed, 'portable') === undefined ? {} : { portable: { name: basename(flag(parsed, 'portable') as string), size: (await stat(resolve(flag(parsed, 'portable') as string))).size, sha256: createHash('sha256').update(await readFile(resolve(flag(parsed, 'portable') as string))).digest('hex') } }),
   format,
   manifest: MANIFEST_ASSET,
   signature: signed ? 'ed25519' : 'unsigned',
   app: { source_sha: sourceSha, dsh_upstream_sha: upstreamSha, node },
+  ...(hostVersion === null ? {} : { host: { version: hostVersion, source_sha: sourceSha } }),
   compatibility: payload.compatibility,
   ...(ci === undefined ? {} : { ci }),
   dependencies: (() => {
@@ -187,7 +240,7 @@ const evidence = {
     return [{ id: 'cli', source_sha: cliSha }]
   })(),
   commands: [
-    `node scripts/release-manifest.ts --archive ${basename(archivePath)} --target ${target} --format ${format}`,
+    `node scripts/release-manifest.ts --archive ${basename(archivePath)} --target ${target} --format ${format} --role ${role}${nodeDescriptorPath === undefined ? '' : ` --node-descriptor ${basename(nodeDescriptorPath)}`}`,
   ],
   unverified: [
     'official signing key is not configured (release is explicitly unsigned)',

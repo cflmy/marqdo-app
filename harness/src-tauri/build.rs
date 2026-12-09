@@ -17,6 +17,19 @@ fn main() {
         .expect("product manifest has no version");
     assert!(!version.is_empty(), "product version is empty");
     println!("cargo:rustc-env=MQDH_PRODUCT_VERSION={version}");
+    let hostVersionPath = Path::new("host-version.json");
+    println!("cargo:rerun-if-changed={}", hostVersionPath.display());
+    let hostVersion = fs::read_to_string(hostVersionPath)
+        .ok()
+        .and_then(|text| {
+            text.split("\"version\"")
+                .nth(1)
+                .and_then(|rest| rest.split('"').nth(1))
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| version.to_string());
+    assert!(!hostVersion.is_empty(), "host version is empty");
+    println!("cargo:rustc-env=MQDH_HOST_VERSION={hostVersion}");
     if let Ok(source) = env::var("MQDH_SOURCE_SHA") {
         println!("cargo:rustc-env=MQDH_EMBEDDED_SOURCE_SHA={source}");
     }

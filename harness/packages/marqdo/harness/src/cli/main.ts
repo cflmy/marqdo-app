@@ -151,7 +151,7 @@ Commands:
   doctor [--json]
   repair [--json]
   report list|show|export|submit|delete|token [...]
-  update check|install|rollback|reconcile|notify [...]
+  update check|plan|install|rollback|reconcile|notify [...]
   network check|audit [...]
   dev inspect|check|scaffold|verify [...]
   uninstall --confirm
@@ -463,18 +463,45 @@ async function runUpdate(parsed: ParsedCommand, io: CliIO, runtime: () => Promis
       const benign = state.last_error === null || state.last_error.code === 'update.unavailable'
       return benign ? 0 : 1
     }
+    case 'plan': {
+      allowFlags(parsed, ['json', 'version', 'channel'])
+      const channel = flag(parsed, 'channel')
+      if (channel !== undefined && channel !== 'stable' && channel !== 'beta') throw new UsageError('--channel must be stable or beta')
+      const requested = flag(parsed, 'version')?.replace(/^mqdh-v/, '')
+      const plan = await updater.plan({
+        ...(requested === undefined ? {} : { version: requested }),
+        ...(channel === undefined ? {} : { channel: channel as ReleaseChannel }),
+      })
+      if (booleanFlag(parsed, 'json')) {
+        io.stdout(json(plan))
+      } else {
+        io.stdout([
+          `plan: ${plan.plan_id}`,
+          `baseline: ${plan.baseline.version ?? 'unknown'}${plan.baseline.node === null ? '' : ` · Node ${plan.baseline.node.version}`}`,
+          `target: ${plan.target.version}${plan.target.node === null ? '' : ` · Node ${plan.target.node.version}`}`,
+          `restart required: ${String(plan.restart_required)}`,
+          `download: ${plan.disk_bytes} bytes`,
+          ...plan.steps.map((step, index) => `  ${index + 1}. ${step}`),
+        ].join('\n') + '\n')
+      }
+      return 0
+    }
     case 'install': {
-      allowFlags(parsed, ['json', 'version', 'channel', 'confirm'])
+      allowFlags(parsed, ['json', 'version', 'channel', 'confirm', 'plan'])
       if (!booleanFlag(parsed, 'confirm')) throw new UsageError('update install requires --confirm')
       const channel = flag(parsed, 'channel')
       if (channel !== undefined && channel !== 'stable' && channel !== 'beta') throw new UsageError('--channel must be stable or beta')
       const requested = flag(parsed, 'version')?.replace(/^mqdh-v/, '')
+      const plan = flag(parsed, 'plan')
       const state = await updater.install({
         confirm: true,
         ...(requested === undefined ? {} : { version: requested }),
         ...(channel === undefined ? {} : { channel: channel as ReleaseChannel }),
+        ...(plan === undefined ? {} : { plan }),
       })
-      io.stdout(booleanFlag(parsed, 'json') ? json(state) : `activated ${state.current?.version ?? 'unknown'}\n`)
+      io.stdout(booleanFlag(parsed, 'json')
+        ? json(state)
+        : `activated ${state.current?.version ?? 'unknown'}${state.plan === null ? '' : ` (plan ${state.plan.plan_id})`}\n`)
       return 0
     }
     case 'rollback': {

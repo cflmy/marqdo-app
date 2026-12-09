@@ -18,7 +18,8 @@
   },
   "dependencies": {
     "@marqdo/mqdh-harness": "workspace:*",
-    "@marqdo/mqdh-ui": "workspace:*"
+    "@marqdo/mqdh-ui": "workspace:*",
+    "dsh-cflmy-wiki": "0.2.1"
   },
   "repository": {
     "type": "git",

@@ -13,8 +13,10 @@ import { join, resolve } from 'node:path'
 export interface InstallLayout {
   /** Installation root, e.g. `~/.local/opt/mqdh` or `%LOCALAPPDATA%\MQDH`. */
   readonly root: string
-  /** Immutable version directories. */
+  /** Immutable application version directories. */
   readonly versions: string
+  /** Immutable Node runtime layers, cached by version, target and digest. */
+  readonly node: string
   /** Candidate trees that are not activated yet. */
   readonly staging: string
   /** Atomic active-version pointer. */
@@ -43,6 +45,7 @@ export function installLayoutOf(root: string): InstallLayout {
   return {
     root: base,
     versions: join(base, 'versions'),
+    node: join(base, 'node'),
     staging: join(base, 'staging'),
     current: join(base, 'current.json'),
     bin: join(base, 'bin'),

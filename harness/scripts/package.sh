@@ -40,11 +40,15 @@ node scripts/tauri/verify-runtime-budget.mjs "$archive" --out "$out/package-budg
 sha256sum "$archive" | tee "$out/$name.tar.gz.sha256"
 
 # Release identity: manifest, sidecar and optional Ed25519 signature.
-manifest_args=(--archive "$archive" --target "$target" --out "$out")
-if [ -n "${MQDH_RELEASE_PRIVATE_KEY:-}" ]; then
-    manifest_args+=(--private-key "$MQDH_RELEASE_PRIVATE_KEY" --public-key "${MQDH_RELEASE_PUBLIC_KEY:?MQDH_RELEASE_PUBLIC_KEY is required with a signing key}")
+# Native builds defer the manifest until the decoupled app and Node layers exist,
+# so one writer records the exact published application artifact and Node layer.
+if [ "${MQDH_MANIFEST_DEFERRED:-0}" != "1" ]; then
+    manifest_args=(--archive "$archive" --target "$target" --out "$out" --role portable)
+    if [ -n "${MQDH_RELEASE_PRIVATE_KEY:-}" ]; then
+        manifest_args+=(--private-key "$MQDH_RELEASE_PRIVATE_KEY" --public-key "${MQDH_RELEASE_PUBLIC_KEY:?MQDH_RELEASE_PUBLIC_KEY is required with a signing key}")
+    fi
+    node scripts/release-manifest.ts "${manifest_args[@]}"
 fi
-node scripts/release-manifest.ts "${manifest_args[@]}"
 
 # Cold install from the archive: clean prefix, clean home, no source checkout.
 tar -xzf "$archive" -C "$verify"

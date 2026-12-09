@@ -104,12 +104,17 @@ Linux 包装成三平台完成。Windows/macOS 不接受 Wine、交叉编译或�
 ## 7. 构建与发布
 
 ```sh
-# CI（GitHub Actions 第二远程，见 CI.md）或等价的固定构建机
+# 应用层发行（不重建宿主）
 pnpm install --frozen-lockfile
 pnpm run build
-bash scripts/tauri/build-linux.sh        # 便携归档 + deb + smoke + 证据附加（Linux job）
+bash scripts/tauri/build-app-only.sh
+
+# 宿主发行（仅在宿主代码真实变化时）
+bash scripts/tauri/build-linux.sh        # deb + smoke + 证据附加（Linux job）
 node scripts/release.ts --version <v> --source "$(git rev-parse HEAD)" --assets .ci --publish
 ```
+
+宿主版本在 `src-tauri/host-version.json` 独立维护；`--version` 同时报告宿主与应用版本，`release-evidence.json.host` 记录本次构建的宿主身份。本发行线的安装器文件名仍使用产品版本，避免破坏既有下载与证据路径；下一次宿主独立发行可以改用宿主 tag。
 
 - 安装器构建环境：GitHub Actions `ubuntu-24.04` / `windows-2022` / `macos-latest`（Apple Silicon），Node 24.22.3、pnpm 11.28.5、Rust 1.100.0、Tauri CLI 2.13.0（固定版本）；本机 `scripts/tauri/build-image.sh` 仅用于开发期本地复现。
 - `build-linux.sh` 从**同一冻结 SHA** 构建，deb 与 portable 归档来自同一生产树；
@@ -121,10 +126,12 @@ node scripts/release.ts --version <v> --source "$(git rev-parse HEAD)" --assets 
 
 ## 8. 更新策略
 
-- 复用现有更新检查：启动后异步检查、期间低频检查、手动检查。
-- Tauri 壳**不启用**静默 updater；只展示真实候选、目标平台、渠道、说明与官方下载。
-- 用户确认后下载官方安装包并用系统安装器覆盖安装；不自动下载、不自动安装、不强制重启。
-- 应用更新与 CLI/Bundle/Tool 更新保持独立事务。
+- 启动顺序固定为：`MQDH_INSTALL_ROOT/current.json` 的活动应用 + Node 组合 → 上一可用组合 → `MQDH_HOME/runtime` 迁移树 → 安装器内嵌种子。内嵌描述符只用于首次安装与恢复，不得覆盖已经验证的活动组合。
+- 应用层与 Node 层分别发行：普通应用更新只安装新的 `versions/<version>-<sha12>` 应用树，复用 `node/node-<version>-<target>-<sha12>` 层；Node 层变化时由同一更新事务安装并验证新层。
+- Tauri 壳**不启用**静默 updater；更新中心只展示真实候选、目标平台、渠道、计划摘要、说明与官方下载。
+- 用户确认绑定精确计划后，应用下载、校验、staging smoke、原子切换与回退由现有更新器完成；不要求重新安装 Tauri，不自动强制重启。
+- 宿主安装器只在宿主原生能力、安全边界或系统集成真实变化时重建；应用层更新不触发 Tauri 构建。
+- 应用更新与 CLI/Bundle/Tool 更新保持独立事务；更新计划只在依赖真实受影响时纳入 Node 层。
 
 ## 9. 明确未完成（不得写成 PASS）
 

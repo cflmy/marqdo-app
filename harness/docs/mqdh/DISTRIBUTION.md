@@ -32,9 +32,10 @@ MQDH 是**默认对外发行**的单用户应用：用户下载安装包，在�
 
 ```text
 MQDH_INSTALL_ROOT/                 # 默认 ~/.local/opt/mqdh
-├── versions/<version>-<sha12>/    # 不可变应用树（含 runtime/node、scripts、apps、packages）
+├── versions/<version>-<sha12>/    # 不可变应用树（scripts、apps、packages；不含 Node）
+├── node/node-<version>-<target>-<sha12>/  # 可跨应用版本复用的 Node 层
 ├── staging/                       # 更新候选（未激活）
-├── current.json                   # 原子活动版本指针（schema/version/install_id/source_sha/previous）
+├── current.json                   # 应用 + Node 组合指针（version/install_id/node/previous/previous_node/plan_id）
 └── bin/mqdh                       # 生成的用户级启动器（读 current.json）
 
 ~/.local/bin/mqdh                  # 可选符号链接
@@ -93,8 +94,11 @@ MQDH-<version>-win-x64.zip
   "platform": { "target": "x86_64-unknown-linux-gnu", "os": "linux", "arch": "x64",
                 "min_glibc": "2.39", "minimum_os": null },
   "channel": "stable",
-  "asset": { "name": "marqdo-harness-0.1.0-x86_64-unknown-linux-gnu.tar.gz",
-             "size": 782566718, "sha256": "<64hex>", "target": "x86_64-unknown-linux-gnu" },
+  "asset": { "name": "mqdh-app-0.1.0-x86_64-unknown-linux-gnu-<64hex>.tar.gz",
+             "size": 27704088, "sha256": "<64hex>", "target": "x86_64-unknown-linux-gnu" },
+  "node_artifact": { "role": "node", "version": "24.22.3",
+                     "name": "mqdh-node-24.22.3-x86_64-unknown-linux-gnu-<64hex>.tar.gz",
+                     "size": 30050736, "sha256": "<64hex>", "target": "x86_64-unknown-linux-gnu" },
   "compatibility": { "cli": ">=3.0.0-rc.6 <4.0.0", "bundle": ">=0.1.0",
                      "protocols": { "analysis": 3, "observation": 1 }, "node": ">=24.22.3" },
   "known_limits": [],
@@ -102,6 +106,8 @@ MQDH-<version>-win-x64.zip
   "signature": { "algorithm": "ed25519", "key_id": "ed25519:…", "value": "<base64>" }
 }
 ```
+
+`asset` 是**应用层**（不含 Node）；`node_artifact` 是其验证过的 Node 层。宿主安装器是同一 Release 的独立角色，摘要记录在 `release-evidence.json.installers`，不由应用清单伪装为应用资产。同一 Release 可以只有一个角色，未出现的角色不得虚构。
 
 - tag：`mqdh-v<version>`；资产命名：`marqdo-harness-<version>-<target>.tar.gz`，禁止同名覆盖。
 - 同 Release 至少包含：归档、`.sha256`、`mqdh-release.json`、`release-evidence.json`；有签名时附 `mqdh-release.json.sig`。
@@ -132,11 +138,12 @@ node scripts/tauri/verify-runtime-mirrors.mjs \
 
 ```sh
 mqdh update check [--json] [--channel stable|beta] [--force]
-mqdh update install --confirm [--version <v>] [--json]
+mqdh update plan  [--json] [--channel stable|beta] [--version <v>]
+mqdh update install --confirm [--plan <plan_id>] [--version <v>] [--json]
 mqdh update rollback --confirm [--json]
 ```
 
-流程：检查（默认 30 分钟缓存，`--force` 立即）→ 版本/平台/glibc/Node/CLI 兼容判断 → 下载到 `staging` → SHA-256/大小 → 解包 → `SOURCE_SHA`、产品版本、`scripts/mqdh.mjs`、`apps/cli/lib/bin.js` 校验 → 用内置 Node 运行候选 `--version` smoke（临时 home）→ 原子写 `current.json` → 保留上一版本供回退。
+流程：检查（默认 30 分钟缓存，`--force` 立即）→ 版本/平台/glibc/Node/CLI 兼容判断 → 生成计划（基线、应用资产、Node 层、磁盘、步骤与摘要）→ 用户确认计划摘要 → 下载应用到 `staging` → SHA-256/大小/平台校验 → 安装或复用 `node/` 层 → 解包并校验 `SOURCE_SHA`、产品版本、`scripts/mqdh.mjs`、`apps/cli/lib/bin.js` → 用该 Node 层运行候选 `--version` smoke（临时 home）→ 原子写 `current.json` → 保留上一应用 + Node 组合供回退。计划生成后基线或目标变化时，旧授权失效并返回 `update.plan_changed`。
 
 - 运行中的进程继续使用已加载的版本；**下一次启动**由 wrapper 读取新指针。活跃任务不因更新切换环境。
 - 失败关闭：摘要/平台/兼容/smoke 任一失败都不改指针，staging 清理。
@@ -150,7 +157,13 @@ mqdh update rollback --confirm [--json]
 ```sh
 pnpm install --frozen-lockfile
 pnpm run build                       # 10/10 gates
-bash scripts/tauri/build-linux.sh    # deb + portable 归档 + 冷 smoke + 安装器证据
+bash scripts/tauri/build-app-only.sh # app 层 + Node 层 + 签名清单，无 Rust/Tauri
+```
+
+宿主原生能力、安全边界或系统集成真实变化时才运行完整安装器构建：
+
+```sh
+bash scripts/tauri/build-linux.sh    # deb + 安装器证据 + 同层 app/Node 资产
 # .ci/: deb、归档、.sha256、mqdh-release.json（含 installers）、release-evidence.json、package-evidence.json
 MQDH_GITEA_TOKEN=... node scripts/release.ts --version 0.2.0-beta.1 \
   --source "$(git rev-parse HEAD)" --assets .ci            # dry-run

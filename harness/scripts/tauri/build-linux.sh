@@ -14,11 +14,11 @@ mkdir -p "$out"
 
 archive="$out/marqdo-harness-${version}-${target}.tar.gz"
 if [ ! -f "$archive" ]; then
-    MQDH_PACKAGE_WORK="${MQDH_PACKAGE_WORK:-/tmp/mqdh-package}" bash scripts/package.sh
+    MQDH_MANIFEST_DEFERRED=1 MQDH_PACKAGE_WORK="${MQDH_PACKAGE_WORK:-/tmp/mqdh-package}" bash scripts/package.sh
 fi
 test -f "$archive"
 
-MQDH_STAGE_TARGET="$target" bash scripts/tauri/stage-tree.sh
+MQDH_STAGE_FORMAT=gz MQDH_STAGE_TARGET="$target" bash scripts/tauri/stage-tree.sh
 stage_json="$out/runtime-stage-$target.json"
 app_stage="$(node -e 'const r=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); console.log(r.app.path)' "$stage_json")"
 node_stage="$(node -e 'const r=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); console.log(r.node.path)' "$stage_json")"
@@ -33,6 +33,17 @@ dep_json="$out/runtime-dependency-$target.json"
 app_archive="$(node -e 'const r=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); console.log(r.app.archive)' "$dep_json")"
 node_archive="$(node -e 'const r=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); console.log(r.node.archive)' "$dep_json")"
 node scripts/tauri/verify-runtime-budget.mjs "$app_archive" "$node_archive" --out "$out/runtime-budget-$target.json"
+
+# One release manifest names the published application layer and its Node layer.
+# The combined portable archive remains a diagnostic artifact, not the update input.
+case "$(basename "$app_archive")" in
+    *.tar.gz) manifest_args=(--archive "$app_archive" --target "$target" --out "$out" --role application --extension tar.gz --node-descriptor "$dep_json" --portable "$archive") ;;
+    *.tar.xz) manifest_args=(--archive "$app_archive" --target "$target" --out "$out" --role application --extension tar.xz --node-descriptor "$dep_json" --portable "$archive") ;;
+esac
+if [ -n "${MQDH_RELEASE_PRIVATE_KEY:-}" ]; then
+    manifest_args+=(--private-key "$MQDH_RELEASE_PRIVATE_KEY" --public-key "${MQDH_RELEASE_PUBLIC_KEY:?MQDH_RELEASE_PUBLIC_KEY is required with a signing key}")
+fi
+node scripts/release-manifest.ts "${manifest_args[@]}"
 
 if [ ! -f src-tauri/icons/icon.ico ] || [ ! -f src-tauri/icons/icon.icns ]; then
     tauri icon src-tauri/icons/icon.png --output src-tauri/icons >/dev/null

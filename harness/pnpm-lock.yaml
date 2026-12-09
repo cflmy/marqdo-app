@@ -15578,6 +15578,9 @@ importers:
       '@marqdo/mqdh-ui':
         specifier: workspace:*
         version: link:../ui
+      dsh-cflmy-wiki:
+        specifier: 0.2.1
+        version: 0.2.1
 
   packages/marqdo/harness: {}
 
@@ -25604,6 +25607,10 @@ packages:
     resolution: {integrity: sha512-uBq4egWHTcTt33a72vpSG0z3HnPuIl6NqYcTrKEg2azoEyl2hpW0zqlxysq2pK9HlDIHyHyakeYaYnSAwd8bow==}
     engines: {node: '>=12'}
 
+  dsh-cflmy-wiki@0.2.1:
+    resolution: {integrity: sha512-6tapCMSa85TQa1thWatD+GXiedQ6GFL8TO8bdjvWe3vH4ApoxtXu2kmw3UgcNeHruemeHBoUNqPA7eft+Oc98Q==}
+    engines: {dsh: ^0.2.2-rc.5}
+
   dts-resolver@3.0.0:
     resolution: {integrity: sha512-1T1f+z+4tl9XD+m+0HBgWoL/nm0bOIffyWaUuUSBlFg/86IWvfx+wjNaO/ybU0AJzG9/Mi5hBUgGV6zCmWEN7Q==}
     engines: {node: ^22.18.0 || >=24.0.0}
@@ -33231,6 +33238,10 @@ snapshots:
       dotenv: 16.6.1
 
   dotenv@16.6.1: {}
+
+  dsh-cflmy-wiki@0.2.1:
+    dependencies:
+      '@deepseek-ai/schemastery': link:vendor/schemastery
 
   dts-resolver@3.0.0(oxc-resolver@11.20.0):
     optionalDependencies:

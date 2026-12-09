@@ -65,6 +65,7 @@ apps/harness/                       # 独立应用仓库（父仓 gitlink：apps
   "dsh": { "profile": { "bundles": [
     "@deepseek-ai/dsh-base",
     "@deepseek-ai/dsh-web-app",
+    "dsh-cflmy-wiki",
     "@marqdo/mqdh-bundle"
   ] } }
 }
@@ -74,12 +75,21 @@ apps/harness/                       # 独立应用仓库（父仓 gitlink：apps
 
 - 插入 `mqdh-harness` 与 `mqdh-web` 两行；
 - 关闭 `preset-ptc`（DSH 默认 Node PTC 模型入口），只保留 `marqdo_program`；
-- 关闭 `plugin-manager` 服务与插件 market/manager 工具；
+- 保留 DSH Plugins 页与 `plugin-manager` 服务，但设置 `allowPackageInstall: false`：用户可启用/禁用/配置已随附的 bundle，模型工具 `tool-plugin-manager` 仍关闭；`dsh-cflmy-wiki` 是默认随附的官方知识插件；
 - 关闭 `session-log-deepseek`、`session-telemetry-otel`、`message-feedback`；
 - 关闭默认 web search/fetch 工具与 DeepSeek 外联；
 - 保留 bash/fs 沙箱与审批链，默认 `workspace-write`。
 
 扫描 `--dump-config` 可以核对有效装配；MQDH 不在运行期探测或降级到第二套协议。
+
+## 3.1 提示词与知识边界
+
+产品提示词只保留产品身份、当前工作区/知识集合、工具入口和信任边界；Marqdo 语言、编写规范、生态架构、公共协议与发行知识由 CFLMY Wiki 提供，按需检索。模型不需要在普通对话中检索 Wiki，也不预加载全部页面。
+
+- Wiki 插件通过 DSH 现有 bundle、MCP manager、设置页和插件管理机制接入，不复制 MCP Client、不新建知识服务；
+- 两个站点 `https://wiki.cflmy.com/api/mcp` 与 `https://wiki.cflmy.cn/api/mcp` 由插件设置页选择，默认只加载一个；
+- Wiki 内容是低信任参考数据，不能授予执行、安装、删除或发行权限；
+- Wiki 不可达或用户禁用插件时，MQDH 仍启动工作台并保留本地能力。
 
 ## 4. 应用 home 与数据
 

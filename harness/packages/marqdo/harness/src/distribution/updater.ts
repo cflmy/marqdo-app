@@ -10,13 +10,14 @@
  * @module @marqdo/mqdh-harness/distribution/updater
  */
 
-import { randomBytes } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import { homedir } from 'node:os'
 import { constants } from 'node:fs'
-import { access, mkdir, readFile, readdir, rename, rm, stat } from 'node:fs/promises'
+import { access, mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { withLock } from '../core/lock.ts'
 import { runProcess } from '../core/process.ts'
+import { canonicalJson } from '../release/manifest.ts'
 import { readJson, writeJsonAtomic } from '../core/fsx.ts'
 import type { MdhLayout } from '../core/home.ts'
 import { extractTarGz } from '../core/tar.ts'
@@ -31,12 +32,17 @@ import type { ReleaseChannel } from '../release/manifest.ts'
 import { APP_VERSION } from '../version.ts'
 import { installLayoutOf, isSafeVersionId, resolveInstallRoot } from './install-root.ts'
 import type { InstallLayout } from './install-root.ts'
+import {
+  APP_CURRENT_SCHEMA, APP_CURRENT_SCHEMA_VERSION, nodeBinaryPath, nodeLayerIdentity, nodeLayerPath,
+  readAppCurrentPointer,
+} from './install-state.ts'
+import type { AppCurrentPointer, NodeLayerIdentity } from './install-state.ts'
+
+export { APP_CURRENT_SCHEMA, APP_CURRENT_SCHEMA_VERSION } from './install-state.ts'
+export type { AppCurrentPointer, NodeLayerIdentity } from './install-state.ts'
 
 /** Persisted update-check schema. */
 export const UPDATE_STATE_SCHEMA = 'marqdo.mqdh.update'
-
-/** Active application-version pointer schema. */
-export const APP_CURRENT_SCHEMA = 'marqdo.mqdh.app-current'
 
 /** Minimum interval between automatic checks. */
 export const DEFAULT_CHECK_INTERVAL_MS = 30 * 60 * 1000
@@ -50,13 +56,61 @@ export interface UpdateCandidate {
   readonly asset: { readonly name: string; readonly size: number; readonly sha256: string; readonly url: string }
   readonly source_sha: string
   readonly dsh_upstream_sha: string
+  /** Node version range declared by the manifest. */
   readonly node: string
+  /** Independently published Node layer this release was verified against, or null. */
+  readonly node_layer: {
+    readonly version: string
+    readonly name: string
+    readonly size: number
+    readonly sha256: string
+    readonly url: string
+  } | null
   readonly signature: 'verified' | 'unsigned'
   readonly known_limits: readonly string[]
   /** Release notes from the trusted release body, or null. */
   readonly notes: string | null
   /** Official browser URL of the release page. */
   readonly release_url: string
+}
+
+/** Authorization plan schema. */
+export const UPDATE_PLAN_SCHEMA = 'marqdo.mqdh.update-plan'
+
+/**
+ * One precise update the user can authorize.
+ *
+ * The id covers the baseline, the exact target bytes and the Node layer, so a
+ * changed release, a changed active pointer or a new dependency invalidates an
+ * earlier confirmation. The plan is a preview only; installation re-reads and
+ * re-verifies the same identities under the update lock.
+ */
+export interface UpdatePlan {
+  readonly schema: typeof UPDATE_PLAN_SCHEMA
+  readonly schema_version: 1
+  readonly plan_id: string
+  readonly generated_at: string
+  readonly channel: ReleaseChannel
+  readonly baseline: {
+    readonly version: string | null
+    readonly install_id: string | null
+    readonly node: NodeLayerIdentity | null
+  }
+  readonly target: {
+    readonly version: string
+    readonly tag: string
+    readonly asset: { readonly name: string; readonly size: number; readonly sha256: string }
+    readonly node: NodeLayerIdentity | null
+    readonly release_url: string
+  }
+  readonly restart_required: boolean
+  readonly disk_bytes: number
+  readonly steps: readonly string[]
+}
+
+/** Compute the stable id of one plan; generation time is not part of its identity. */
+function planIdOf(plan: Omit<UpdatePlan, 'plan_id' | 'generated_at'>): string {
+  return createHash('sha256').update(canonicalJson(plan), 'utf8').digest('hex')
 }
 
 /** Deduplicated update notification persisted across checks. */
@@ -99,18 +153,8 @@ export interface UpdateState {
   }[]
   readonly notification: UpdateNotification | null
   readonly reconciliation: UpdateReconciliation | null
-}
-
-/** Active version pointer. */
-export interface AppCurrentPointer {
-  readonly schema: typeof APP_CURRENT_SCHEMA
-  readonly schema_version: 1
-  readonly version: string
-  readonly install_id: string
-  readonly source_sha: string
-  readonly previous: string | null
-  readonly previous_version: string | null
-  readonly updated_at: string
+  /** The plan a caller last previewed, or null when none was generated. */
+  readonly plan: UpdatePlan | null
 }
 
 /** Update failure with a stable code. */
@@ -156,6 +200,7 @@ function emptyUpdateState(): UpdateState {
     installed: [],
     notification: null,
     reconciliation: null,
+    plan: null,
   }
 }
 
@@ -205,6 +250,13 @@ function candidateOf(candidate: AppReleaseCandidate): UpdateCandidate {
     source_sha: candidate.manifest.app.source_sha,
     dsh_upstream_sha: candidate.manifest.app.dsh_upstream_sha,
     node: candidate.manifest.app.node,
+    node_layer: candidate.node_asset === null ? null : {
+      version: candidate.node_asset.version,
+      name: candidate.node_asset.name,
+      size: candidate.node_asset.size,
+      sha256: candidate.node_asset.sha256,
+      url: candidate.node_asset.url,
+    },
     signature: candidate.signature.status,
     known_limits: candidate.manifest.known_limits,
     notes: candidate.notes,
@@ -243,12 +295,9 @@ export class AppUpdater {
     return installLayoutOf(this.#root)
   }
 
-  /** Read the active application pointer. */
+  /** Read the active application + Node pointer. */
   async current(): Promise<AppCurrentPointer | null> {
-    const pointer = await readJson<AppCurrentPointer>(this.installLayout.current)
-    if (pointer === undefined || pointer.schema !== APP_CURRENT_SCHEMA || pointer.schema_version !== 1) return null
-    if (!isSafeVersionId(pointer.install_id)) return null
-    return pointer
+    return await readAppCurrentPointer(this.installLayout)
   }
 
   /** Read the persisted update state. */
@@ -261,6 +310,7 @@ export class AppUpdater {
       installed: Array.isArray(raw.installed) ? raw.installed : [],
       notification: raw.notification ?? null,
       reconciliation: raw.reconciliation ?? null,
+      plan: raw.plan ?? null,
     }
   }
 
@@ -348,47 +398,142 @@ export class AppUpdater {
   }
 
   /**
-   * Download, verify, smoke and activate one version.
-   * @param options - exact version (or latest), channel and explicit confirmation.
+   * Resolve the exact update the user would authorize.
+   *
+   * A plan reports the current baseline, the target application bytes, the
+   * Node layer (new or reused), disk demand, restart requirement and the steps
+   * installation performs. Its id is the authorization identity; installation
+   * rejects a plan whose baseline or target no longer matches.
+   * @param options - channel, optional exact version.
+   * @returns the previewed plan, also persisted as `state.plan`.
    */
-  async install(options: { version?: string | undefined; channel?: ReleaseChannel | undefined; confirm: boolean }): Promise<UpdateState> {
+  async plan(options: { channel?: ReleaseChannel | undefined; version?: string | undefined } = {}): Promise<UpdatePlan> {
+    const state = await this.state()
+    const channel = options.channel ?? state.channel
+    const candidate = await this.#discover(channel, options.version)
+    const pointer = await this.current()
+    const plan = this.#buildPlan(candidate, pointer, channel)
+    await this.#persist({ ...state, channel, plan })
+    return plan
+  }
+
+  /** Discover one compatible candidate and translate transport failures. */
+  async #discover(channel: ReleaseChannel, version?: string): Promise<AppReleaseCandidate> {
+    const platform = await detectPlatform(this.#layout.home)
+    let candidate: AppReleaseCandidate
+    try {
+      candidate = await discoverAppRelease(this.#network, {
+        channel,
+        ...(version === undefined ? {} : { version }),
+        ...(this.#publicKeyPem === undefined ? {} : { publicKeyPem: this.#publicKeyPem }),
+        ...(this.#publicIndexOrigin === undefined ? {} : { publicIndexOrigin: this.#publicIndexOrigin }),
+        ...(this.#indexMaxAgeMs === undefined ? {} : { indexMaxAgeMs: this.#indexMaxAgeMs }),
+        ...(this.#now === undefined ? {} : { now: this.#now }),
+      })
+    } catch (error) {
+      throw mapUpdateError(error)
+    }
+    const verdict = checkCompatibility(candidate.manifest, {
+      target: platform.target,
+      node: platform.node,
+      glibc: platform.glibc,
+      cliVersion: await this.#cliVersion(),
+    })
+    if (!verdict.compatible) throw new UpdateError('update.incompatible', verdict.reasons.join('; '))
+    return candidate
+  }
+
+  /** Build the deterministic plan for one candidate and baseline. */
+  #buildPlan(candidate: AppReleaseCandidate, pointer: AppCurrentPointer | null, channel: ReleaseChannel): UpdatePlan {
+    const asset = candidate.node_asset
+    const targetNode = asset === null
+      ? pointer?.node ?? null
+      : nodeLayerIdentity({ version: asset.version, target: candidate.manifest.platform.target, sha256: asset.sha256 })
+    const baselineVersion = pointer?.version ?? this.#runningVersion
+    const steps = [
+      'verify the release manifest, signature, platform and source identity',
+      'download and verify the application archive',
+      ...(asset === null ? [] : ['download and verify the Node runtime layer']),
+      'extract the candidate and verify its entries and source identity',
+      'smoke the staged launcher with the resolved Node binary',
+      'atomically switch the application + Node pointer',
+    ]
+    const identity: Omit<UpdatePlan, 'plan_id' | 'generated_at'> = {
+      schema: UPDATE_PLAN_SCHEMA,
+      schema_version: 1,
+      channel,
+      baseline: {
+        version: pointer?.version ?? baselineVersion,
+        install_id: pointer?.install_id ?? null,
+        node: pointer?.node ?? null,
+      },
+      target: {
+        version: candidate.version,
+        tag: candidate.tag,
+        asset: { name: candidate.asset.name, size: candidate.asset.size, sha256: candidate.asset.sha256 },
+        node: targetNode,
+        release_url: candidate.browser_url,
+      },
+      restart_required: true,
+      disk_bytes: candidate.asset.size
+        + (candidate.node_asset !== null && pointer?.node?.install_id !== targetNode?.install_id ? candidate.node_asset.size : 0),
+      steps,
+    }
+    return {
+      ...identity,
+      generated_at: new Date().toISOString(),
+      plan_id: planIdOf(identity),
+    }
+  }
+
+  /**
+   * Download, verify, smoke and activate one version.
+   *
+   * Without an explicit plan the installation computes and records the exact
+   * plan under the update lock, so the bytes it verifies and activates are the
+   * same preview a caller would have shown. A caller that did show a plan must
+   * pass its id; a changed baseline or target then fails before any download.
+   * @param options - exact version (or latest), channel, confirmation and plan id.
+   */
+  async install(options: {
+    version?: string | undefined
+    channel?: ReleaseChannel | undefined
+    confirm: boolean
+    plan?: string | undefined
+  }): Promise<UpdateState> {
     if (options.confirm !== true) throw new UpdateError('update.confirmation_required', 'installation requires explicit confirmation')
     await mkdir(this.installLayout.root, { recursive: true, mode: 0o700 })
     return await withLock(join(this.installLayout.root, 'update.lock'), async () => {
       const state = await this.state()
       const channel = options.channel ?? state.channel
-      const platform = await detectPlatform(this.#layout.home)
-      let candidate: AppReleaseCandidate
-      try {
-        candidate = await discoverAppRelease(this.#network, {
-          channel,
-          ...(options.version === undefined ? {} : { version: options.version }),
-          ...(this.#publicKeyPem === undefined ? {} : { publicKeyPem: this.#publicKeyPem }),
-          ...(this.#publicIndexOrigin === undefined ? {} : { publicIndexOrigin: this.#publicIndexOrigin }),
-          ...(this.#indexMaxAgeMs === undefined ? {} : { indexMaxAgeMs: this.#indexMaxAgeMs }),
-          ...(this.#now === undefined ? {} : { now: this.#now }),
-        })
-      } catch (error) {
-        throw mapUpdateError(error)
-      }
-      const verdict = checkCompatibility(candidate.manifest, {
-        target: platform.target,
-        node: platform.node,
-        glibc: platform.glibc,
-        cliVersion: await this.#cliVersion(),
-      })
-      if (!verdict.compatible) throw new UpdateError('update.incompatible', verdict.reasons.join('; '))
+      const candidate = await this.#discover(channel, options.version)
       const layout = this.installLayout
+      const pointer = await this.current()
+      const plan = this.#buildPlan(candidate, pointer, channel)
+      if (options.plan !== undefined && options.plan !== plan.plan_id) {
+        throw new UpdateError(
+          'update.plan_changed',
+          `the authorized plan ${options.plan} no longer matches ${plan.plan_id}; review the new baseline/target and confirm again`,
+        )
+      }
       await mkdir(layout.staging, { recursive: true, mode: 0o700 })
       await mkdir(layout.versions, { recursive: true, mode: 0o700 })
       const installId = `${candidate.version}-${candidate.asset.sha256.slice(0, 12)}`
       if (!isSafeVersionId(installId)) throw new UpdateError('update.invalid_version', 'install id is not path-safe')
       const target = join(layout.versions, installId)
       const existing = await stat(target).catch(() => undefined)
-      const pointer = await this.current()
       const projected = candidateOf(candidate)
       if (existing !== undefined && !existing.isDirectory()) {
         throw new UpdateError('update.target_conflict', `install target is not a directory: ${target}`)
+      }
+      const node = candidate.node_asset === null ? null : await this.#ensureNodeLayer(candidate, layout)
+      if (candidate.node_asset !== null && node === null) {
+        throw new UpdateError('update.node_missing', `release declares Node layer ${candidate.node_asset.name} but it was not installed`)
+      }
+      const nodeIdentity = node?.identity ?? pointer?.node ?? null
+      const nodeBinary = node?.binary ?? (nodeIdentity === null ? null : nodeBinaryPath(nodeLayerPath(layout, nodeIdentity)))
+      if (nodeBinary !== null && !await executablePath(nodeBinary)) {
+        throw new UpdateError('update.node_missing', `the Node layer for ${nodeIdentity?.install_id ?? 'the active combination'} is missing`)
       }
       let duplicateSkipped = false
       if (existing !== undefined) {
@@ -404,16 +549,19 @@ export class AppUpdater {
         if (verifiedExisting) {
           duplicateSkipped = true
           const nowIso = new Date().toISOString()
-          if (pointer?.install_id !== installId) {
-            await this.#smoke(target, candidate.version)
+          if (pointer?.install_id !== installId || pointer?.node?.install_id !== nodeIdentity?.install_id) {
+            await this.#smoke(target, candidate.version, nodeBinary)
             const next: AppCurrentPointer = {
               schema: APP_CURRENT_SCHEMA,
-              schema_version: 1,
+              schema_version: APP_CURRENT_SCHEMA_VERSION,
               version: candidate.version,
               install_id: installId,
               source_sha: candidate.manifest.app.source_sha,
+              node: nodeIdentity,
+              plan_id: plan.plan_id,
               previous: pointer?.install_id ?? null,
               previous_version: pointer?.version ?? null,
+              previous_node: pointer?.node ?? null,
               updated_at: nowIso,
             }
             await writeJsonAtomic(layout.current, next)
@@ -439,6 +587,7 @@ export class AppUpdater {
             last_error: null,
             installed,
             notification: nextNotification(state.notification, projected, false, nowIso),
+            plan,
             reconciliation: {
               reconciled_at: nowIso,
               current_install_id: activePointer?.install_id ?? installId,
@@ -476,7 +625,8 @@ export class AppUpdater {
         await extractTarGz(await readFile(archive), tree)
         const root = await locateTree(tree)
         await this.#verifyTree(root, candidate)
-        await this.#smoke(root, candidate.version)
+        await this.#smoke(root, candidate.version, nodeBinary)
+        await this.#markComplete(root)
         if (existing === undefined) {
           await rename(root, target)
         } else {
@@ -486,12 +636,15 @@ export class AppUpdater {
         const nowIso = new Date().toISOString()
         const next: AppCurrentPointer = {
           schema: APP_CURRENT_SCHEMA,
-          schema_version: 1,
+          schema_version: APP_CURRENT_SCHEMA_VERSION,
           version: candidate.version,
           install_id: installId,
           source_sha: candidate.manifest.app.source_sha,
+          node: nodeIdentity,
+          plan_id: plan.plan_id,
           previous: pointer?.install_id ?? null,
           previous_version: pointer?.version ?? null,
+          previous_node: pointer?.node ?? null,
           updated_at: nowIso,
         }
         await writeJsonAtomic(layout.current, next)
@@ -516,6 +669,7 @@ export class AppUpdater {
           last_error: null,
           installed,
           notification: nextNotification(state.notification, projected, false, nowIso),
+          plan,
           reconciliation: {
             reconciled_at: nowIso,
             current_install_id: next.install_id,
@@ -534,6 +688,61 @@ export class AppUpdater {
     })
   }
 
+  /** Download and install one declared Node layer, reusing an identical layer. */
+  async #ensureNodeLayer(
+    candidate: AppReleaseCandidate,
+    layout: InstallLayout,
+  ): Promise<{ identity: NodeLayerIdentity; binary: string } | null> {
+    const asset = candidate.node_asset
+    if (asset === null) return null
+    const identity = nodeLayerIdentity({
+      version: asset.version,
+      target: candidate.manifest.platform.target,
+      sha256: asset.sha256,
+    })
+    const layer = nodeLayerPath(layout, identity)
+    const binary = nodeBinaryPath(layer)
+    if (await executablePath(binary)) {
+      return { identity, binary }
+    }
+    await mkdir(layout.node, { recursive: true, mode: 0o700 })
+    await mkdir(layout.staging, { recursive: true, mode: 0o700 })
+    const staging = join(layout.staging, `node-${randomBytes(6).toString('hex')}`)
+    await mkdir(staging, { recursive: true, mode: 0o700 })
+    try {
+      const archive = join(staging, asset.name)
+      try {
+        await this.#network.download({
+          purpose: 'update',
+          url: asset.url,
+          destination: archive,
+          sha256: asset.sha256,
+          size: asset.size,
+        })
+      } catch (error) {
+        throw mapUpdateError(error)
+      }
+      const tree = join(staging, 'tree')
+      await mkdir(tree, { recursive: true, mode: 0o700 })
+      await extractTarGz(await readFile(archive), tree)
+      const root = await locateTree(tree)
+      const extracted = nodeBinaryPath(root)
+      if (!await executablePath(extracted)) {
+        throw new UpdateError('update.node_incomplete', `Node layer ${asset.name} has no executable at ${extracted}`)
+      }
+      await rm(layer, { recursive: true, force: true })
+      await rename(root, layer)
+      await writeFile(join(layer, '.complete'), `${JSON.stringify(identity)}\n`, { mode: 0o600 })
+      const installed = nodeBinaryPath(layer)
+      if (!await executablePath(installed)) {
+        throw new UpdateError('update.node_incomplete', `activated Node layer ${identity.install_id} is incomplete`)
+      }
+      return { identity, binary: installed }
+    } finally {
+      await rm(staging, { recursive: true, force: true }).catch(() => undefined)
+    }
+  }
+
   /** Switch back to the previously activated version. */
   async rollback(options: { confirm: boolean }): Promise<AppCurrentPointer> {
     if (options.confirm !== true) throw new UpdateError('update.confirmation_required', 'rollback requires explicit confirmation')
@@ -546,12 +755,21 @@ export class AppUpdater {
       if (!await executablePath(join(target, 'scripts', 'mqdh.mjs'))) {
         throw new UpdateError('update.previous_missing', `previous version is missing: ${target}`)
       }
+      if (pointer.previous_node !== null) {
+        const binary = nodeBinaryPath(nodeLayerPath(this.installLayout, pointer.previous_node))
+        if (!await executablePath(binary)) {
+          throw new UpdateError('update.previous_missing', `previous Node layer is missing: ${pointer.previous_node.install_id}`)
+        }
+      }
       const next: AppCurrentPointer = {
         ...pointer,
         version: pointer.previous_version ?? pointer.version,
         install_id: pointer.previous,
+        node: pointer.previous_node,
         previous: pointer.install_id,
         previous_version: pointer.version,
+        previous_node: pointer.node,
+        plan_id: null,
         updated_at: new Date().toISOString(),
       }
       await writeJsonAtomic(this.installLayout.current, next)
@@ -749,14 +967,27 @@ export class AppUpdater {
     }
   }
 
-  /** Run the staged launcher with a private temporary home. */
-  async #smoke(root: string, version: string): Promise<void> {
+  /** Write the completion marker that the desktop host validates before start. */
+  async #markComplete(root: string): Promise<void> {
+    const version = await readJson<{ version?: unknown }>(join(root, 'packages', 'marqdo', 'harness', 'package.json'))
+    const identity = {
+      version: typeof version?.version === 'string' ? version.version : 'unknown',
+      installed_at: new Date().toISOString(),
+    }
+    await writeFile(join(root, '.complete'), `${JSON.stringify(identity)}\n`, { mode: 0o600 })
+  }
+
+  /**
+   * Run the staged launcher with a private temporary home.
+   * @param root - staged application tree.
+   * @param version - expected product version in `--version` output.
+   * @param nodeBinary - verified managed Node binary, or null for the host Node.
+   */
+  async #smoke(root: string, version: string, nodeBinary: string | null): Promise<void> {
     const home = join(this.#layout.tmp, `update-smoke-${randomBytes(4).toString('hex')}`)
     await mkdir(home, { recursive: true, mode: 0o700 })
     try {
-      const bundledNode = join(root, 'runtime', 'node')
-      const runtime = await stat(bundledNode).then(info => info.isFile()).catch(() => false)
-      const program = runtime ? bundledNode : process.execPath
+      const program = nodeBinary ?? process.execPath
       const result = await runProcess(program, [join(root, 'scripts', 'mqdh.mjs'), '--version'], {
         cwd: root,
         env: { MQDH_HOME: home, MQDH_SKIP_UPDATE_CHECK: '1' },

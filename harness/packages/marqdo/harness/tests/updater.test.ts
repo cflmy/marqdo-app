@@ -10,7 +10,7 @@ import { execFileSync } from 'node:child_process'
 import { createHash, generateKeyPairSync } from 'node:crypto'
 import { createServer } from 'node:http'
 import type { IncomingMessage, Server, ServerResponse } from 'node:http'
-import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -19,7 +19,7 @@ import { ensureMdhHome } from '../src/core/home.ts'
 import { detectPlatform } from '../src/platform/detect.ts'
 import { AppUpdater, UpdateError } from '../src/distribution/updater.ts'
 import { EgressClient } from '../src/network/client.ts'
-import { assetNameFor, signAppReleaseManifest } from '../src/release/manifest.ts'
+import { applicationAssetNameFor, assetNameFor, signAppReleaseManifest } from '../src/release/manifest.ts'
 import type { AppReleaseManifest } from '../src/release/manifest.ts'
 
 const keys = generateKeyPairSync('ed25519')
@@ -33,6 +33,7 @@ async function buildRelease(input: {
   version: string
   target: string
   corruptDigest?: boolean
+  node?: { readonly version: string; readonly archive: string; readonly sha256: string; readonly size: number; readonly name: string }
 }): Promise<{ archive: string; manifest: string; signature: string; size: number; sha256: string }> {
   const name = `marqdo-harness-${input.version}-${input.target}`
   const tree = join(input.root, `tree-${input.version}`)
@@ -58,11 +59,23 @@ async function buildRelease(input: {
     platform: { target: input.target, os: 'linux', arch: 'x64', min_glibc: null, minimum_os: null },
     channel: 'stable',
     asset: {
-      name: assetNameFor(input.version, input.target),
+      name: input.node === undefined
+        ? assetNameFor(input.version, input.target)
+        : applicationAssetNameFor(input.version, input.target, input.corruptDigest === true ? '0'.repeat(64) : sha256),
       size: bytes.byteLength,
       sha256: input.corruptDigest === true ? '0'.repeat(64) : sha256,
       target: input.target,
     },
+    ...(input.node === undefined ? {} : {
+      node_artifact: {
+        role: 'node' as const,
+        version: input.node.version,
+        name: input.node.name,
+        size: input.node.size,
+        sha256: input.node.sha256,
+        target: input.target,
+      },
+    }),
     compatibility: { cli: '>=3.0.0 <4.0.0', bundle: '>=0.1.0', protocols: { analysis: 3, observation: 1 }, node: '>=24.0.0' },
     known_limits: ['test archive only'],
     published_at: '2026-11-28T00:00:00Z',
@@ -74,6 +87,32 @@ async function buildRelease(input: {
   return { archive, manifest, signature, size: bytes.byteLength, sha256 }
 }
 
+/** Build one Node layer archive with a launcher at its top level. */
+async function buildNodeLayer(input: { root: string; version: string; target: string }): Promise<{
+  archive: string
+  name: string
+  sha256: string
+  size: number
+}> {
+  const directoryName = 'mqdh-node'
+  const tree = join(input.root, `node-tree-${input.version}`)
+  const directory = join(tree, directoryName)
+  await mkdir(directory, { recursive: true })
+  const binary = join(directory, process.platform === 'win32' ? 'node.exe' : 'node')
+  await writeFile(binary, `#!/bin/sh\nexec "${process.execPath}" "$@"\n`)
+  execFileSync('chmod', ['755', binary])
+  const archive = join(input.root, `mqdh-node-${input.version}-${input.target}.tar.gz`)
+  execFileSync('tar', ['-czf', archive, '-C', tree, directoryName])
+  const bytes = await readFile(archive)
+  const sha256 = createHash('sha256').update(bytes).digest('hex')
+  return {
+    archive,
+    name: `mqdh-node-${input.version}-${input.target}-${sha256}.tar.gz`,
+    sha256,
+    size: bytes.byteLength,
+  }
+}
+
 /** Start a Gitea-compatible fake publishing server. */
 async function startReleaseServer(releases: readonly {
   tag: string
@@ -82,24 +121,31 @@ async function startReleaseServer(releases: readonly {
   signature: string
   size: number
   body?: string
+  node?: { readonly archive: string; readonly name: string; readonly size: number }
 }[]): Promise<{ server: Server; authority: string; stop: () => void }> {
   const server = createServer(async (req: IncomingMessage, res: ServerResponse) => {
     const url = req.url ?? ''
     if (url.startsWith('/api/v1/repos/cflmy/marqdo-app-harness/releases')) {
       const authority = `http://127.0.0.1:${(server.address() as { port: number }).port}`
       res.setHeader('content-type', 'application/json')
-      res.end(JSON.stringify(releases.map(release => ({
-        tag_name: release.tag,
-        prerelease: false,
-        draft: false,
-        target_commitish: null,
-        body: release.body ?? null,
-        assets: [
-          { name: 'mqdh-release.json', size: Buffer.byteLength(release.manifest), browser_download_url: `${authority}/assets/${release.tag}/mqdh-release.json` },
-          { name: 'mqdh-release.json.sig', size: Buffer.byteLength(release.signature), browser_download_url: `${authority}/assets/${release.tag}/mqdh-release.json.sig` },
-          { name: release.archive.split('/').at(-1), size: release.size, browser_download_url: `${authority}/assets/${release.tag}/archive.tar.gz` },
-        ],
-      }))))
+      res.end(JSON.stringify(releases.map((release) => {
+        const manifestAsset = (JSON.parse(release.manifest) as { asset: { name: string } }).asset
+        return {
+          tag_name: release.tag,
+          prerelease: false,
+          draft: false,
+          target_commitish: null,
+          body: release.body ?? null,
+          assets: [
+            { name: 'mqdh-release.json', size: Buffer.byteLength(release.manifest), browser_download_url: `${authority}/assets/${release.tag}/mqdh-release.json` },
+            { name: 'mqdh-release.json.sig', size: Buffer.byteLength(release.signature), browser_download_url: `${authority}/assets/${release.tag}/mqdh-release.json.sig` },
+            { name: manifestAsset.name, size: release.size, browser_download_url: `${authority}/assets/${release.tag}/archive.tar.gz` },
+            ...(release.node === undefined ? [] : [
+              { name: release.node.name, size: release.node.size, browser_download_url: `${authority}/assets/${release.tag}/node.tar.gz` },
+            ]),
+          ],
+        }
+      })))
       return
     }
     const match = /^\/assets\/([^/]+)\/(.+)$/.exec(url)
@@ -109,6 +155,7 @@ async function startReleaseServer(releases: readonly {
       if (match[2] === 'mqdh-release.json') { res.end(release.manifest); return }
       if (match[2] === 'mqdh-release.json.sig') { res.end(release.signature); return }
       if (match[2] === 'archive.tar.gz') { res.end(await readFile(release.archive)); return }
+      if (match[2] === 'node.tar.gz' && release.node !== undefined) { res.end(await readFile(release.node.archive)); return }
     }
     res.statusCode = 404
     res.end()
@@ -333,5 +380,62 @@ test('notifications deduplicate, scheduler avoids duplicates, and reconcile pres
     assert.equal(await readFile(prevDir, 'utf8'), `${SOURCE}\n`)
   } finally {
     server.stop()
+  }
+})
+
+test('installs an application and Node layer, reuses Node on the next app update, and rejects a stale plan', async () => {
+  const productVersion = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8')).version as string
+  const nextMajor = Number(productVersion.split('.')[0]) + 1
+  const previousVersion = `${nextMajor}.0.0`
+  const nextVersion = `${nextMajor + 1}.0.0`
+  const target = (await detectPlatform()).target
+  const root = await mkdtemp(join(tmpdir(), 'mqdh-layered-release-'))
+  const node = await buildNodeLayer({ root, version: '24.22.3', target })
+  const v2 = await buildRelease({ root, version: previousVersion, target, node: { ...node, version: '24.22.3' } })
+  const v3 = await buildRelease({ root, version: nextVersion, target })
+  const server = await startReleaseServer([
+    {
+      tag: `mqdh-v${previousVersion}`,
+      archive: v2.archive,
+      manifest: v2.manifest,
+      signature: v2.signature,
+      size: v2.size,
+      node: { archive: node.archive, name: node.name, size: node.size },
+    },
+    { tag: `mqdh-v${nextVersion}`, archive: v3.archive, manifest: v3.manifest, signature: v3.signature, size: v3.size },
+  ])
+  const { updater, installRoot } = await makeUpdater(server.authority)
+  try {
+    const plan = await updater.plan({ version: previousVersion })
+    assert.equal(plan.target.version, previousVersion)
+    assert.equal(plan.target.node?.version, '24.22.3')
+    assert.match(plan.plan_id, /^[0-9a-f]{64}$/)
+
+    await assert.rejects(
+      updater.install({ confirm: true, version: previousVersion, plan: '0'.repeat(64) }),
+      (error: unknown) => error instanceof UpdateError && error.code === 'update.plan_changed',
+    )
+    const first = await updater.install({ confirm: true, version: previousVersion, plan: plan.plan_id })
+    assert.equal(first.current?.version, previousVersion)
+    const pointer = await updater.current()
+    assert.equal(pointer?.node?.version, '24.22.3')
+    assert.equal(pointer?.plan_id, plan.plan_id)
+    assert.equal(await readFile(join(installRoot, 'node', pointer?.node?.install_id ?? 'missing', process.platform === 'win32' ? 'node.exe' : 'node'), 'utf8').then(text => text.length > 0), true)
+
+    const reused = await updater.plan({ version: nextVersion })
+    assert.equal(reused.target.node?.install_id, pointer?.node?.install_id)
+    const second = await updater.install({ confirm: true, version: nextVersion, plan: reused.plan_id })
+    assert.equal(second.current?.version, nextVersion)
+    const advanced = await updater.current()
+    assert.equal(advanced?.node?.install_id, pointer?.node?.install_id)
+    assert.equal(advanced?.previous_node?.install_id, pointer?.node?.install_id)
+
+    const rolled = await updater.rollback({ confirm: true })
+    assert.equal(rolled.version, previousVersion)
+    assert.equal(rolled.node?.install_id, pointer?.node?.install_id)
+    assert.equal(rolled.previous_node?.install_id, pointer?.node?.install_id)
+  } finally {
+    server.stop()
+    await rm(root, { recursive: true, force: true })
   }
 })

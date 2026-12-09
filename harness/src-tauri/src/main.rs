@@ -29,11 +29,20 @@ use std::time::{Duration, Instant};
 use tauri::webview::{NewWindowResponse, PageLoadEvent};
 use tauri::{Manager, RunEvent, Url, WebviewUrl, WebviewWindowBuilder};
 
+mod install_state;
 mod runtime;
-use runtime::{ensure_runtime, LocalArchiveOverrides, RuntimeDependency, StartupProgress};
+use runtime::{ensure_runtime, prepare_marqdo, LocalArchiveOverrides, RuntimeDependency, StartupProgress};
 
 /// Product version embedded from the package manifest at compile time.
 const VERSION: &str = env!("MQDH_PRODUCT_VERSION");
+
+/// Host version embedded from `src-tauri/host-version.json`.
+///
+/// The host is a low-frequency artifact: ordinary application releases keep
+/// the same host version and binary. The installer is still named with the
+/// product version in this release line so existing download paths remain
+/// stable; the host identity is recorded separately in the release evidence.
+const HOST_VERSION: &str = env!("MQDH_HOST_VERSION");
 
 /// Source SHA embedded by the release build when available.
 const SOURCE_SHA: &str = match option_env!("MQDH_EMBEDDED_SOURCE_SHA") {
@@ -328,7 +337,13 @@ fn prepare_home() -> Result<PathBuf, String> {
     Ok(home)
 }
 
-/// Locate a bundled runtime archive beside the executable (deb/windows layout).
+/// Locate the verified runtime combination, falling back to the seed.
+///
+/// Startup order is deliberate: the committed application + Node combination
+/// the updater installed, then the previous combination, then a legacy
+/// `MQDH_HOME/runtime` tree for migration, then the embedded seed descriptor.
+/// The seed is a recovery and first-install input; it never overrides a healthy
+/// committed combination.
 fn resolve_runtime(
     home: &Path,
     app: Option<&tauri::AppHandle>,
@@ -346,22 +361,49 @@ fn resolve_runtime(
             return Ok((tree, node));
         }
     }
+    let root = install_state::install_root();
+    match install_state::resolve_active(&root) {
+        Ok(active) => {
+            log_line(home, &format!("runtime: active combination {}", active.tree.display()));
+            prepare_marqdo(&active.node, &active.tree, home, app.is_none(), on_status)?;
+            on_status(StartupProgress::done("download", "下载运行依赖"));
+            on_status(StartupProgress::done("verify", "校验安装文件"));
+            on_status(StartupProgress::done("extract", "解压运行环境"));
+            on_status(StartupProgress::running("launch", "正在启动并打开工作台…"));
+            return Ok((active.tree, active.node));
+        }
+        Err(error) => log_line(home, &format!("runtime: active combination unavailable: {error}")),
+    }
+    if let Some(active) = install_state::legacy_home_tree(home) {
+        log_line(home, &format!("runtime: using legacy home tree {}", active.tree.display()));
+        prepare_marqdo(&active.node, &active.tree, home, app.is_none(), on_status)?;
+        on_status(StartupProgress::done("download", "下载运行依赖"));
+        on_status(StartupProgress::done("verify", "校验安装文件"));
+        on_status(StartupProgress::done("extract", "解压运行环境"));
+        on_status(StartupProgress::running("launch", "正在启动并打开工作台…"));
+        return Ok((active.tree, active.node));
+    }
     if let Some(value) = option_env!("MQDH_RUNTIME_DEPENDENCY") {
         let dependency = RuntimeDependency::parse(value)?;
         let local_app = std::env::var_os("MQDH_TAURI_APP_ARCHIVE")
             .or_else(|| std::env::var_os("MQDH_TAURI_RUNTIME_ARCHIVE"))
             .map(PathBuf::from);
         let local_node = std::env::var_os("MQDH_TAURI_NODE_ARCHIVE").map(PathBuf::from);
-        return ensure_runtime(
+        let (tree, node) = ensure_runtime(
             LocalArchiveOverrides {
                 app: local_app.as_deref(),
                 node: local_node.as_deref(),
             },
             Some(&dependency),
             home,
+            &root,
             app.is_none(),
             on_status,
-        );
+        )?;
+        if let Err(error) = install_state::commit_pointer(&root, &tree, &node, Some(&dependency)) {
+            log_line(home, &format!("runtime: cannot commit the seed pointer: {error}"));
+        }
+        return Ok((tree, node));
     }
     let mut archives: Vec<PathBuf> = Vec::new();
     if let Some(app) = app {
@@ -391,13 +433,18 @@ fn resolve_runtime(
     archives.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources").join("mqdh-runtime.tar.gz"));
     for archive in archives {
         if archive.is_file() {
-            return ensure_runtime(
+            let (tree, node) = ensure_runtime(
                 LocalArchiveOverrides { app: Some(&archive), node: None },
                 None,
                 home,
+                &root,
                 app.is_none(),
                 on_status,
-            );
+            )?;
+            if let Err(error) = install_state::commit_pointer(&root, &tree, &node, None) {
+                log_line(home, &format!("runtime: cannot commit the seed pointer: {error}"));
+            }
+            return Ok((tree, node));
         }
     }
     Err("bundled MQDH runtime archive is missing from the installation".to_string())
@@ -644,7 +691,7 @@ fn start_workbench(app: &tauri::AppHandle, window: &tauri::WebviewWindow, state:
 fn main() {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     if arguments.iter().any(|argument| argument == "--version" || argument == "-V") {
-        println!("mqdh {VERSION}");
+        println!("mqdh-desktop {HOST_VERSION} (app {VERSION})");
         return;
     }
     if arguments.iter().any(|argument| argument == "--smoke") {
