@@ -126,7 +126,7 @@ node scripts/release.ts --version <v> --source "$(git rev-parse HEAD)" --assets 
 
 ## 8. 更新策略
 
-- 启动顺序固定为：`MQDH_INSTALL_ROOT/current.json` 的活动应用 + Node 组合 → 上一可用组合 → `MQDH_HOME/runtime` 迁移树 → 安装器内嵌种子。内嵌描述符只用于首次安装与恢复，不得覆盖已经验证的活动组合。
+- 启动顺序固定为：`MQDH_INSTALL_ROOT/current.json` 的活动应用 + Node 组合 → 上一可用组合 → **安装器内嵌种子** → `MQDH_HOME/runtime` 迁移树。**种子必须优先于旧 runtime 树**：覆盖安装后旧 `runtime/mqdh-*` 可能仍存在，若它先被使用，启动器/界面已是新版而实际运行的是旧插件组合，会产生“插件页等 pluginManager、会话预设失败、市场仍走内网”的假故障。内嵌种子只用于首次安装与恢复，不得覆盖已经验证的活动组合。
 - 应用层与 Node 层分别发行：普通应用更新只安装新的 `versions/<version>-<sha12>` 应用树，复用 `node/node-<version>-<target>-<sha12>` 层；Node 层变化时由同一更新事务安装并验证新层。
 - Tauri 壳**不启用**静默 updater；更新中心只展示真实候选、目标平台、渠道、计划摘要、说明与官方下载。
 - 用户确认绑定精确计划后，应用下载、校验、staging smoke、原子切换与回退由现有更新器完成；不要求重新安装 Tauri，不自动强制重启。

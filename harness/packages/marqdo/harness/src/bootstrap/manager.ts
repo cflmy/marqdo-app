@@ -380,10 +380,20 @@ export class BootstrapManager {
   async maybeAutoStart(): Promise<boolean> {
     if (process.env.MQDH_AUTO_BOOTSTRAP?.trim() === '0') return false
     if (this.#live?.status === 'running') return false
-    const ecosystem = await this.#runtime.ecosystem.status()
-    if (ecosystem.runtime.installed) return false
     const existing = await this.#load()
-    if (existing.status !== 'never') return false
+    const ecosystem = await this.#runtime.ecosystem.status()
+    // A shipped tool release can be retired by a newer CLI after the runtime
+    // itself is healthy. Retry failed default tools on a later start so users
+    // do not have to discover `mqdh bootstrap --force`; the cooldown keeps a
+    // still-failing release from probing the network on every launch.
+    const failedTools = Object.values(existing.tools).some(tool => tool.status === 'failed')
+    if (ecosystem.runtime.installed) {
+      if (existing.status !== 'degraded' || !failedTools) return false
+      const previous = Date.parse(existing.updated_at ?? existing.finished_at ?? '')
+      if (Number.isFinite(previous) && Date.now() - previous < 5 * 60 * 1000) return false
+    } else if (existing.status !== 'never') {
+      return false
+    }
     const offlineDir = envOffline()
     if (this.#runtime.network.config.offline && offlineDir === undefined) return false
     void this.run({

@@ -50,7 +50,7 @@ export interface CapabilityView {
   readonly summary: string
   readonly source_id: string
   readonly source_label: string
-  readonly source_kind: 'gitea' | 'directory'
+  readonly source_kind: 'gitea' | 'github' | 'gitee' | 'directory'
   readonly active_version: string | null
   readonly active_sha256: string | null
   readonly active_path: string | null

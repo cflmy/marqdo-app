@@ -129,12 +129,18 @@ async function cleanup(root: string): Promise<void> {
   await rm(root, { recursive: true, force: true })
 }
 
-test('default market configuration names only a dynamic official source', () => {
+test('default market configuration uses public GitHub and Gitee, never the internal Gitea', () => {
   const config = defaultMarketConfig('https://git.cflmy.cn')
-  assert.equal(config.sources.length, 1)
-  assert.equal(config.sources[0]?.id, 'official')
+  assert.equal(config.sources.length, 2)
+  assert.equal(config.sources[0]?.id, 'github')
+  assert.equal(config.sources[0]?.kind, 'github')
+  assert.equal(config.sources[0]?.base, 'https://api.github.com')
   assert.deepEqual(config.sources[0]?.topics, ['marqdo-ext', 'marqdo-tool'])
   assert.equal(config.sources[0]?.owners[0], 'cflmy')
+  assert.equal(config.sources[1]?.id, 'gitee')
+  assert.equal(config.sources[1]?.kind, 'gitee')
+  assert.equal(config.sources[1]?.base, 'https://gitee.com/api/v5')
+  assert.ok(config.sources.every(source => source.base !== 'https://git.cflmy.cn'))
 })
 
 test('market configuration rejects duplicates, unknown keys and relative directories', () => {

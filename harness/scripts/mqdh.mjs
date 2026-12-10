@@ -67,16 +67,23 @@ async function ensureProfile(dshHome) {
   const profileDir = join(dshHome, 'profiles', 'mqdh')
   const profileModules = join(profileDir, 'node_modules')
   const nodeModules = join(profileModules, '@marqdo')
+  const deepseekModules = join(profileModules, '@deepseek-ai')
   await mkdir(nodeModules, { recursive: true, mode: 0o700 })
+  await mkdir(deepseekModules, { recursive: true, mode: 0o700 })
   await mkdir(profileModules, { recursive: true, mode: 0o700 })
   await chmod(profileDir, 0o700)
+  // These bundles are the product's own composition and the plugin page's Host
+  // services. A stale profile that lost one of them must not leave the Plugins
+  // page waiting for `pluginManager`; optional bundles (including the Wiki) keep
+  // their user-selected on/off state.
+  const requiredBundles = ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app', '@marqdo/mqdh-bundle']
   const manifest = {
     name: 'mqdh-profile',
     private: true,
     dependencies: { 'dsh-cflmy-wiki': '0.2.1' },
     dsh: {
       profile: {
-        bundles: ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app', 'dsh-cflmy-wiki', '@marqdo/mqdh-bundle'],
+        bundles: [...requiredBundles, 'dsh-cflmy-wiki'],
       },
     },
   }
@@ -96,11 +103,23 @@ async function ensureProfile(dshHome) {
     && Array.isArray(existing.dsh.profile.bundles)
   if (!validExisting) {
     await writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, { mode: 0o600 })
-  } else if (existing.dependencies?.['dsh-cflmy-wiki'] === undefined) {
-    // Existing profiles gain the dependency without changing their selection:
-    // the bundle stays disabled until the user turns it on in Plugins.
-    const next = { ...existing, dependencies: { ...existing.dependencies, 'dsh-cflmy-wiki': '0.2.1' } }
-    await writeFile(manifestPath, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600 })
+  } else {
+    const selected = existing.dsh.profile.bundles
+    const optional = selected.filter(name => !requiredBundles.includes(name) && name !== 'dsh-cflmy-wiki')
+    const repaired = [...requiredBundles, ...optional]
+    if (selected.includes('dsh-cflmy-wiki')) repaired.push('dsh-cflmy-wiki')
+    const dependencies = existing.dependencies ?? {}
+    const needsRepair = requiredBundles.some(name => !selected.includes(name))
+      || repaired.some((name, index) => name !== selected[index])
+      || dependencies['dsh-cflmy-wiki'] === undefined
+    if (needsRepair) {
+      const next = {
+        ...existing,
+        dependencies: { ...dependencies, 'dsh-cflmy-wiki': '0.2.1' },
+        dsh: { ...existing.dsh, profile: { ...existing.dsh.profile, bundles: repaired } },
+      }
+      await writeFile(manifestPath, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600 })
+    }
   }
   // Bundle packages are resolved from the profile's own node_modules. Only
   // replace a link when missing or pointing to a different checkout so normal
@@ -108,13 +127,20 @@ async function ensureProfile(dshHome) {
   const wikiTarget = await exists(join(root, 'node_modules', 'dsh-cflmy-wiki'))
     ? join(root, 'node_modules', 'dsh-cflmy-wiki')
     : join(root, 'packages', 'marqdo', 'bundle', 'node_modules', 'dsh-cflmy-wiki')
-  for (const [name, target] of [
-    ['mqdh-bundle', join(root, 'packages', 'marqdo', 'bundle')],
-    ['mqdh-harness', join(root, 'packages', 'marqdo', 'harness')],
-    ['mqdh-ui', join(root, 'packages', 'marqdo', 'ui')],
-    ['dsh-cflmy-wiki', wikiTarget],
+  const schemasteryTarget = await exists(join(root, 'node_modules', '@deepseek-ai', 'schemastery'))
+    ? join(root, 'node_modules', '@deepseek-ai', 'schemastery')
+    : join(root, 'packages', 'marqdo', 'bundle', 'node_modules', '@deepseek-ai', 'schemastery')
+  for (const [name, target, scope] of [
+    ['mqdh-bundle', join(root, 'packages', 'marqdo', 'bundle'), nodeModules],
+    ['mqdh-harness', join(root, 'packages', 'marqdo', 'harness'), nodeModules],
+    ['mqdh-ui', join(root, 'packages', 'marqdo', 'ui'), nodeModules],
+    ['dsh-cflmy-wiki', wikiTarget, profileModules],
+    // The Wiki bundle imports this runtime dependency. Resolve it from the
+    // profile too: Windows junctions are not guaranteed to be realpathed, so
+    // resolving only from the app tree leaves the plugin unimportable.
+    ['schemastery', schemasteryTarget, deepseekModules],
   ]) {
-    const link = join(name === 'dsh-cflmy-wiki' ? profileModules : nodeModules, name)
+    const link = join(scope, name)
     const currentTarget = await readlink(link).catch(() => null)
     if (currentTarget !== null && resolve(dirname(link), currentTarget) === resolve(target)) {
       continue

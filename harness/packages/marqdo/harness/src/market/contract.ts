@@ -71,12 +71,18 @@ export interface MarketManifest {
 }
 
 /** One projected market entry. */
+/** Parse a persisted source kind without collapsing the public forges to Gitea. */
+function parseSourceKind(value: string, label: string): 'gitea' | 'github' | 'gitee' | 'directory' {
+  if (value === 'gitea' || value === 'github' || value === 'gitee' || value === 'directory') return value
+  throw new Error(`${label}.source_kind is not gitea, github, gitee or directory: ${value}`)
+}
+
 export interface MarketEntry {
   /** `${source_id}:${kind}:${id}`; versions are selected at install time. */
   readonly key: string
   readonly source_id: string
   readonly source_label: string
-  readonly source_kind: 'gitea' | 'directory'
+  readonly source_kind: 'gitea' | 'github' | 'gitee' | 'directory'
   readonly kind: MarketKind
   readonly id: string
   readonly name: string
@@ -164,7 +170,7 @@ export interface CapabilityRecord {
   readonly key: string
   readonly source_id: string
   readonly source_label: string
-  readonly source_kind: 'gitea' | 'directory'
+  readonly source_kind: 'gitea' | 'github' | 'gitee' | 'directory'
   readonly kind: MarketKind
   readonly id: string
   readonly name: string
@@ -462,7 +468,7 @@ export function parseMarketIndex(value: unknown): MarketIndex {
       key: requiredString(entry, 'key', 'market entry'),
       source_id: requiredString(entry, 'source_id', 'market entry'),
       source_label: requiredString(entry, 'source_label', 'market entry'),
-      source_kind: requiredString(entry, 'source_kind', 'market entry') === 'directory' ? 'directory' : 'gitea',
+      source_kind: parseSourceKind(requiredString(entry, 'source_kind', 'market entry'), 'market entry'),
       kind,
       id: requiredString(entry, 'id', 'market entry'),
       name: requiredString(entry, 'name', 'market entry'),
@@ -578,7 +584,7 @@ export function parseCapabilityIndex(value: unknown): CapabilityIndex {
       key: requiredString(capability, 'key', 'capability record'),
       source_id: requiredString(capability, 'source_id', 'capability record'),
       source_label: requiredString(capability, 'source_label', 'capability record'),
-      source_kind: requiredString(capability, 'source_kind', 'capability record') === 'directory' ? 'directory' : 'gitea',
+      source_kind: parseSourceKind(requiredString(capability, 'source_kind', 'capability record'), 'capability record'),
       kind,
       id: requiredString(capability, 'id', 'capability record'),
       name: requiredString(capability, 'name', 'capability record'),

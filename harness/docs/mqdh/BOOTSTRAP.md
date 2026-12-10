@@ -31,6 +31,8 @@ onboard     写 product.json，记录终态证据
 
 ## 3. 幂等、恢复与并发
 
+- 运行时已就绪但默认 Tool 安装失败时，下一次启动会在 5 分钟冷却后自动重试 Tool 安装，不需要用户先发现 `--force`。若公开快照中的 Tool 版本仍被当前 CLI 拒绝，状态保持 `degraded` 并保留真实错误码。
+
 - 已有 `status=ready`、环境结构健康且 knowledge Tool 已安装时，第二次 `bootstrap` 只校验并写完成标记，不访问网络（实测约 0.2s）。
 - `--force` 忽略复用，重新执行完整事务。
 - `bootstrap.lock` 保证单实例；生态安装另有 `install.lock`，两个事务不能并发改 `current.json`。

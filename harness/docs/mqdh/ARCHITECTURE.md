@@ -15,7 +15,7 @@ Marqdo Harness 是 Marqdo 生态的官方单用户应用：一个基于 [DeepSee
 | --- | --- | --- |
 | Agent Loop、模型适配、会话、持久事件、工具门禁、取消、子任务 | DSH 上游 | 复用，不建立第二套状态机 |
 | Cordis、Profile、Bundle、Web 外壳 | DSH 上游 | 保留；产品通过唯一 `mqdh` profile 叠层 |
-| 文件、Shell、MCP 等通用工具 | DSH 上游 | 保留受控基础能力；关闭插件管理与默认外联 |
+| 文件、Shell、MCP 等通用工具 | DSH 上游 | 保留受控基础能力；插件管理保留为只读入口，关闭插件包安装与默认外联 |
 | 生态安装 / 更新 | MQDH 下游 | `@marqdo/mqdh-harness` 的 ecosystem 模块 |
 | 文稿执行 | MQDH 下游 | `marqdo_program` 单一模型入口 |
 | 私人知识 | MQDH 下游 | 集合、导入、索引适配、检索与授权 |

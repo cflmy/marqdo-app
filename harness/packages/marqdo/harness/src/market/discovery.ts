@@ -13,7 +13,7 @@
 
 import { lstat, realpath, stat } from 'node:fs/promises'
 import { isAbsolute, join, relative, resolve } from 'node:path'
-import type { EgressClient } from '../network/client.ts'
+import type { EgressClient, EgressResponse } from '../network/client.ts'
 import { NetworkError } from '../network/client.ts'
 import { digestFile, readJson, realpathWithin } from '../core/fsx.ts'
 import { targetTriple } from '../platform/detect.ts'
@@ -83,15 +83,49 @@ interface EntryMetadata {
   readonly risk: string | null
 }
 
-/** Request one market JSON document through the shared egress client. */
-async function marketJson(network: EgressClient, url: string, label: string, maxBytes = 2 * 1024 * 1024): Promise<unknown> {
-  let response
-  try {
-    response = await network.request({ purpose: 'market', url, method: 'GET', maxBytes, timeoutMs: 30_000 })
-  } catch (error) {
-    if (error instanceof NetworkError) throw new MarketError(MARKET_ERROR.refreshFailed, `${label}: ${error.code}`)
-    throw error
+/** One retryable transport failure boundary for market reads. */
+const RETRYABLE_STATUS = new Set([429, 500, 502, 503, 504])
+const MARKET_ATTEMPTS = 3
+
+/** Wait before one bounded retry. */
+async function retryDelay(attempt: number): Promise<void> {
+  await new Promise(resolve => setTimeout(resolve, 250 * 2 ** (attempt - 1)))
+}
+
+/** Request one URL with bounded retries for transient transport/status failures. */
+async function marketRequest(
+  network: EgressClient,
+  options: { url: string; maxBytes: number; timeoutMs: number; headers?: Readonly<Record<string, string>> },
+  label: string,
+): Promise<EgressResponse> {
+  let lastError: unknown
+  for (let attempt = 1; attempt <= MARKET_ATTEMPTS; attempt += 1) {
+    try {
+      const response = await network.request({
+        purpose: 'market', url: options.url, method: 'GET', maxBytes: options.maxBytes,
+        timeoutMs: options.timeoutMs, ...(options.headers === undefined ? {} : { headers: options.headers }),
+      })
+      if (RETRYABLE_STATUS.has(response.status) && attempt < MARKET_ATTEMPTS) {
+        await retryDelay(attempt)
+        continue
+      }
+      return response
+    } catch (error) {
+      lastError = error
+      if (!(error instanceof NetworkError) || !error.retryable || attempt === MARKET_ATTEMPTS) break
+      await retryDelay(attempt)
+    }
   }
+  if (lastError instanceof NetworkError) throw new MarketError(MARKET_ERROR.refreshFailed, `${label}: ${lastError.code}`)
+  throw lastError
+}
+
+/** Request one market JSON document through the shared egress client. */
+async function marketJson(
+  network: EgressClient, url: string, label: string, maxBytes = 2 * 1024 * 1024,
+  headers?: Readonly<Record<string, string>>,
+): Promise<unknown> {
+  const response = await marketRequest(network, { url, maxBytes, timeoutMs: 30_000, ...(headers === undefined ? {} : { headers }) }, label)
   if (response.status < 200 || response.status >= 300) {
     throw new MarketError(MARKET_ERROR.refreshFailed, `${label}: HTTP ${response.status}`)
   }
@@ -106,13 +140,7 @@ async function marketJson(network: EgressClient, url: string, label: string, max
 
 /** Fetch one small text document through the shared egress client. */
 async function marketText(network: EgressClient, url: string, label: string, maxBytes = 64 * 1024): Promise<string> {
-  let response
-  try {
-    response = await network.request({ purpose: 'market', url, method: 'GET', maxBytes, timeoutMs: 20_000 })
-  } catch (error) {
-    if (error instanceof NetworkError) throw new MarketError(MARKET_ERROR.refreshFailed, `${label}: ${error.code}`)
-    throw error
-  }
+  const response = await marketRequest(network, { url, maxBytes, timeoutMs: 20_000 }, label)
   if (response.status < 200 || response.status >= 300) {
     throw new MarketError(MARKET_ERROR.refreshFailed, `${label}: HTTP ${response.status}`)
   }
@@ -164,13 +192,19 @@ function parseRelease(value: unknown, label: string): GiteaRelease {
   }
 }
 
-/** Discover repositories for one Gitea source. */
+/** Discover repositories for one Gitea or GitHub source. */
 async function giteaRepositories(
   source: MarketSourceConfig,
   network: EgressClient,
 ): Promise<{ repositories: GiteaRepository[]; warnings: string[] }> {
   if (source.base === null) throw new MarketError(MARKET_ERROR.configInvalid, `source ${source.id} has no base`)
   const base = source.base
+  const github = source.kind === 'github'
+  const gitee = source.kind === 'gitee'
+  const api = github || gitee ? base : `${base}/api/v1`
+  const headers = github
+    ? { Accept: 'application/vnd.github+json', 'User-Agent': 'mqdh-market' }
+    : undefined
   const repositories = new Map<string, GiteaRepository>()
   const warnings: string[] = []
   const add = (value: unknown, label: string): void => {
@@ -185,26 +219,33 @@ async function giteaRepositories(
   }
   for (const name of source.repositories) {
     try {
-      add(await marketJson(network, `${base}/api/v1/repos/${name}`, `repository ${name}`), `repository ${name}`)
+      add(await marketJson(network, `${api}/repos/${name}`, `repository ${name}`, 2 * 1024 * 1024, headers), `repository ${name}`)
     } catch (error) {
       if (error instanceof MarketError) warnings.push(error.message)
       else throw error
     }
   }
   const search = async (topic: string): Promise<void> => {
-    const url = `${base}/api/v1/repos/search?q=${encodeURIComponent(topic)}&topic=true&limit=50`
-    const parsed = await marketJson(network, url, `topic ${topic}`)
+    const url = github
+      ? `${api}/search/repositories?q=${encodeURIComponent(`topic:${topic}`)}&per_page=50`
+      : `${api}/repos/search?q=${encodeURIComponent(topic)}&topic=true&limit=50`
+    const parsed = await marketJson(network, url, `topic ${topic}`, 2 * 1024 * 1024, headers)
     const record = recordOf(parsed)
-    const data = record === undefined ? undefined : record.data
+    const data = record === undefined ? undefined : (github ? record.items : record.data)
     if (!Array.isArray(data)) {
-      throw new MarketError(MARKET_ERROR.refreshFailed, `topic ${topic}: response has no data array`)
+      throw new MarketError(MARKET_ERROR.refreshFailed, `topic ${topic}: response has no ${github ? 'items' : 'data'} array`)
     }
     for (const item of data) add(item, `topic ${topic}`)
   }
   for (const topic of source.topics) await search(topic)
   if (source.topics.length === 0) {
     for (const owner of source.owners) {
-      const parsed = await marketJson(network, `${base}/api/v1/users/${owner}/repos?limit=50`, `repositories of ${owner}`)
+      const url = github
+        ? `${api}/users/${owner}/repos?per_page=50&type=public`
+        : gitee
+          ? `${api}/users/${owner}/repos?per_page=50`
+          : `${api}/users/${owner}/repos?limit=50`
+      const parsed = await marketJson(network, url, `repositories of ${owner}`, 2 * 1024 * 1024, headers)
       if (!Array.isArray(parsed)) {
         throw new MarketError(MARKET_ERROR.refreshFailed, `repositories of ${owner}: response is not an array`)
       }
@@ -277,6 +318,13 @@ function kindOf(repository: GiteaRepository, source: MarketSourceConfig): Market
   const tool = repository.topics.includes('marqdo-tool')
   if (ext && !tool) return 'ext'
   if (tool && !ext) return 'tool'
+  // Gitee mirrors carry no topics. Their repository names are still the public
+  // naming contract (`marqdo-ext-*`, `marqdo-tool-*`), so use that before the
+  // source default instead of dropping every mirror repository.
+  if (source.kind === 'gitee') {
+    if (repository.name === 'marqdo-ext' || repository.name.startsWith('marqdo-ext-')) return 'ext'
+    if (repository.name === 'marqdo-tool' || repository.name.startsWith('marqdo-tool-')) return 'tool'
+  }
   return source.default_kind
 }
 
@@ -393,9 +441,18 @@ async function giteaEntry(
     warnings.push(`${repository.full_name}: no marqdo-ext/marqdo-tool topic and no source default_kind`)
     return null
   }
+  const github = source.kind === 'github'
+  const gitee = source.kind === 'gitee'
+  const api = github || gitee ? base : `${base}/api/v1`
+  const headers = github
+    ? { Accept: 'application/vnd.github+json', 'User-Agent': 'mqdh-market' }
+    : undefined
   let releasesValue: unknown
   try {
-    releasesValue = await marketJson(network, `${base}/api/v1/repos/${repository.full_name}/releases?limit=30`, `releases of ${repository.full_name}`)
+    const url = github
+      ? `${api}/repos/${repository.full_name}/releases?per_page=30`
+      : `${api}/repos/${repository.full_name}/releases?limit=30`
+    releasesValue = await marketJson(network, url, `releases of ${repository.full_name}`, 2 * 1024 * 1024, headers)
   } catch (error) {
     warnings.push(error instanceof Error ? error.message : String(error))
     return null
@@ -419,8 +476,9 @@ async function giteaEntry(
   for (const release of releases) {
     const asset = selectAsset(release, platform)
     if (asset === undefined) continue
-    if (!asset.url.startsWith(`${base}/`)) {
-      warnings.push(`${repository.full_name}@${release.tag_name}: asset URL is outside ${base}`)
+    const allowedAssetPrefix = github ? 'https://github.com/' : gitee ? 'https://gitee.com/' : `${base}/`
+    if (!asset.url.startsWith(allowedAssetPrefix)) {
+      warnings.push(`${repository.full_name}@${release.tag_name}: asset URL is outside ${allowedAssetPrefix}`)
       continue
     }
     let metadata: EntryMetadata | null = null
@@ -471,7 +529,11 @@ async function giteaEntry(
       signature: metadata?.signature ?? { status: 'unsigned', algorithm: null, key_id: null, value: null },
       knownLimitations: metadata?.known_limitations ?? [],
       risk: metadata?.risk ?? null,
-      browserUrl: `${base}/${repository.full_name}/releases/tag/${release.tag_name}`,
+      browserUrl: github
+        ? `https://github.com/${repository.full_name}/releases/tag/${release.tag_name}`
+        : gitee
+          ? `https://gitee.com/${repository.full_name}/releases/tag/${release.tag_name}`
+          : `${base}/${repository.full_name}/releases/tag/${release.tag_name}`,
       now: options.now().toISOString(),
     })
   }

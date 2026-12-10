@@ -235,7 +235,7 @@ export class MarketIndexService {
           })
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error)
-          const status = offline && source.kind === 'gitea' ? 'offline' : 'stale'
+          const status = offline && (source.kind === 'gitea' || source.kind === 'github') ? 'offline' : 'stale'
           states.push({
             id: source.id,
             status,

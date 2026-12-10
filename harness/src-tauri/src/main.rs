@@ -340,10 +340,10 @@ fn prepare_home() -> Result<PathBuf, String> {
 /// Locate the verified runtime combination, falling back to the seed.
 ///
 /// Startup order is deliberate: the committed application + Node combination
-/// the updater installed, then the previous combination, then a legacy
-/// `MQDH_HOME/runtime` tree for migration, then the embedded seed descriptor.
-/// The seed is a recovery and first-install input; it never overrides a healthy
-/// committed combination.
+/// the updater installed, then the embedded seed descriptor, then a legacy
+/// `MQDH_HOME/runtime` tree. The seed is the installer's own application layer;
+/// preferring the legacy tree over it would silently run an old beta tree after
+/// a reinstall and leave the new launcher with an ancient plugin composition.
 fn resolve_runtime(
     home: &Path,
     app: Option<&tauri::AppHandle>,
@@ -373,15 +373,6 @@ fn resolve_runtime(
             return Ok((active.tree, active.node));
         }
         Err(error) => log_line(home, &format!("runtime: active combination unavailable: {error}")),
-    }
-    if let Some(active) = install_state::legacy_home_tree(home) {
-        log_line(home, &format!("runtime: using legacy home tree {}", active.tree.display()));
-        prepare_marqdo(&active.node, &active.tree, home, app.is_none(), on_status)?;
-        on_status(StartupProgress::done("download", "下载运行依赖"));
-        on_status(StartupProgress::done("verify", "校验安装文件"));
-        on_status(StartupProgress::done("extract", "解压运行环境"));
-        on_status(StartupProgress::running("launch", "正在启动并打开工作台…"));
-        return Ok((active.tree, active.node));
     }
     if let Some(value) = option_env!("MQDH_RUNTIME_DEPENDENCY") {
         let dependency = RuntimeDependency::parse(value)?;
@@ -446,6 +437,15 @@ fn resolve_runtime(
             }
             return Ok((tree, node));
         }
+    }
+    if let Some(active) = install_state::legacy_home_tree(home) {
+        log_line(home, &format!("runtime: using legacy home tree {}", active.tree.display()));
+        prepare_marqdo(&active.node, &active.tree, home, app.is_none(), on_status)?;
+        on_status(StartupProgress::done("download", "下载运行依赖"));
+        on_status(StartupProgress::done("verify", "校验安装文件"));
+        on_status(StartupProgress::done("extract", "解压运行环境"));
+        on_status(StartupProgress::running("launch", "正在启动并打开工作台…"));
+        return Ok((active.tree, active.node));
     }
     Err("bundled MQDH runtime archive is missing from the installation".to_string())
 }
