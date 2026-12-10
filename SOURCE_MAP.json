@@ -24,7 +24,7 @@
       "path": ".github/workflows/mqdh-release.yml"
     }
   ],
-  "projected_tree_digest": "sha256:16fd88586b779c8dc940bae24f989906be937935bec16cc2888cc14d240cf754",
+  "projected_tree_digest": "sha256:1d05c2e80ecdecf23c6da249baf95dde17ec78d6df6481316afa746f56435a3d",
   "projection_policy_digest": "sha256:ecc8cb290ba975e07a5864f341dafdc6a352f6bf2e120a63b6e1d2c1b16360ca",
   "public_repository": "marqdo-app",
   "schema": "marqdo.public-source-map",
